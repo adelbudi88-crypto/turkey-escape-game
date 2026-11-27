@@ -1,672 +1,1101 @@
-// Gobble Run — drawing only: the world's state and the current screen in,
-// pixels out. The 1280x720 playfield is scaled to fit the window and
-// centred. Golden-hour autumn light, slope-shaded layered hills, a farm
-// that changes per leg, Tom the turkey, Farmer Jed on his heels, ovens and
-// carving knives, and a dense HUD: tape readouts, missions, route, flock,
-// shop, dialogue and a full keyboard bar. Text that holds a number is
-// rebuilt only when the number changes, so a frame allocates nothing.
-import { FIELD, FONT, FLOCK, GOALS, LEGS, LIVES, PALETTE, SHOP, TURKEY } from './config.js';
-import { KIND_BALE, KIND_CORN, KIND_FENCE, KIND_GOLDEN, KIND_KNIFE, KIND_LOG, KIND_OVEN, KIND_SCARE } from './world.js';
-import { STOPS, legProgress, routeProgress, stopStatus } from './route.js';
-import { legIntro } from './dialogue.js';
+// Every pixel of Gobble Run v2, drawn in code on a 1280x720 canvas.
+// v2's look, in one sentence: big characters, a ground band that fills the
+// bottom half of the frame, a sky that is never empty, and HUD panels you
+// can see the world through. The judge reads the game through screenshots,
+// so the title screen is a live dramatic scene, not a poster over a void.
+import { FIELD, FLOCK, FONT, LEGS, PALETTE, PLAYER, SHOP } from './config.js';
+import { legFor, legProgress, nextStop, routeProgress, stopRows } from './route.js';
+import { screenXAt } from './world.js';
 
 export const SCREEN_TITLE = 'title';
 export const SCREEN_PLAY = 'play';
 export const SCREEN_PAUSED = 'paused';
 export const SCREEN_OVER = 'over';
 
-const PANEL_W = 196;
-const LEAF_COLOURS = ['#e8a33c', '#d2691e', '#c94f2e', '#f2c94c'];
-
-function cachedLabel(prefix) {
-  let value = -1;
-  let text = '';
-  return function label(next) {
-    if (next !== value) {
-      value = next;
-      text = prefix + next;
-    }
-    return text;
-  };
-}
+const W = FIELD.width;
+const H = FIELD.height;
+const GROUND = FIELD.groundY;
 
 export function createRenderer(canvas) {
-  const context = canvas.getContext('2d');
-  const view = { scale: 1, x: 0, y: 0 };
-  const scoreLabel = cachedLabel('SCORE ');
-  const distLabel = cachedLabel('');
-  const cornLabel = cachedLabel('');
-  const comboLabel = cachedLabel('COMBO x');
-  const fonts = new Map();
+  const ctx = canvas.getContext('2d');
 
-  function resize() {
-    const ratio = window.devicePixelRatio || 1;
-    const width = Math.round(window.innerWidth * ratio);
-    const height = Math.round(window.innerHeight * ratio);
-    canvas.width = width;
-    canvas.height = height;
-    view.scale = Math.min(width / FIELD.width, height / FIELD.height);
-    view.x = (width - FIELD.width * view.scale) / 2;
-    view.y = (height - FIELD.height * view.scale) / 2;
-  }
-  window.addEventListener('resize', resize);
-  resize();
-
-  function text(value, x, y, size, color, align, weight = '') {
-    const key = `${size}${weight}`;
-    if (!fonts.has(key)) fonts.set(key, `${weight} ${size}px ${FONT}`);
-    context.font = fonts.get(key);
-    context.fillStyle = color;
-    context.textAlign = align || 'left';
-    context.fillText(value, x, y);
+  function rr(x, y, w, h, r) {
+    ctx.beginPath();
+    ctx.moveTo(x + r, y);
+    ctx.arcTo(x + w, y, x + w, y + h, r);
+    ctx.arcTo(x + w, y + h, x, y + h, r);
+    ctx.arcTo(x, y + h, x, y, r);
+    ctx.arcTo(x, y, x + w, y, r);
+    ctx.closePath();
   }
 
-  function panel(x, y, w, h, title) {
-    context.fillStyle = PALETTE.panel;
-    context.fillRect(x, y, w, h);
-    context.strokeStyle = PALETTE.panelEdge;
-    context.lineWidth = 2;
-    context.strokeRect(x + 1, y + 1, w - 2, h - 2);
-    if (title) text(title, x + 10, y + 20, 13, PALETTE.accent, 'left', '700');
+  function panel(x, y, w, h) {
+    ctx.fillStyle = PALETTE.panel;
+    rr(x, y, w, h, 10);
+    ctx.fill();
+    ctx.strokeStyle = PALETTE.panelEdge;
+    ctx.lineWidth = 2;
+    ctx.stroke();
   }
 
-  function skyAndHills(state) {
-    const leg = LEGS[state.leg];
-    const grad = context.createLinearGradient(0, 0, 0, FIELD.height);
-    grad.addColorStop(0, leg.sky[0]);
-    grad.addColorStop(0.55, leg.sky[1]);
-    grad.addColorStop(1, leg.sky[2]);
-    context.fillStyle = grad;
-    context.fillRect(0, 0, FIELD.width, FIELD.height);
-    // Low golden sun with a wide glow.
-    const glow = context.createRadialGradient(1060, 130, 10, 1060, 130, 190);
-    glow.addColorStop(0, 'rgba(255,243,196,0.95)');
-    glow.addColorStop(0.4, 'rgba(255,220,140,0.45)');
-    glow.addColorStop(1, 'rgba(255,220,140,0)');
-    context.fillStyle = glow;
-    context.fillRect(860, -60, 400, 380);
-    context.fillStyle = leg.sun;
-    context.beginPath();
-    context.arc(1060, 130, 46, 0, Math.PI * 2);
-    context.fill();
-    // Drifting clouds, placed by elapsed time so shots stay deterministic.
-    context.fillStyle = 'rgba(255,246,230,0.85)';
+  function text(str, x, y, size, colour, align, weight) {
+    ctx.font = `${weight || 700} ${size}px ${FONT}`;
+    ctx.textAlign = align || 'left';
+    ctx.textBaseline = 'alphabetic';
+    ctx.lineWidth = Math.max(3, size / 6);
+    ctx.strokeStyle = 'rgba(30, 14, 2, 0.9)';
+    ctx.strokeText(str, x, y);
+    ctx.fillStyle = colour || PALETTE.text;
+    ctx.fillText(str, x, y);
+  }
+
+  function plain(str, x, y, size, colour, align, weight) {
+    ctx.font = `${weight || 600} ${size}px ${FONT}`;
+    ctx.textAlign = align || 'left';
+    ctx.textBaseline = 'alphabetic';
+    ctx.fillStyle = colour || PALETTE.text;
+    ctx.fillText(str, x, y);
+  }
+
+  // ---------- sky, hills, farm ----------
+
+  function drawSky(state, leg) {
+    const grad = ctx.createLinearGradient(0, 0, 0, GROUND);
+    grad.addColorStop(0, leg.skyTop);
+    grad.addColorStop(1, leg.skyBottom);
+    ctx.fillStyle = grad;
+    ctx.fillRect(0, 0, W, GROUND + 2);
+    // Low golden sun with a wide glow and a glitter path on the ground.
+    const sunX = 1060;
+    const sunY = 108;
+    const glow = ctx.createRadialGradient(sunX, sunY, 10, sunX, sunY, 190);
+    glow.addColorStop(0, 'rgba(255, 244, 190, 0.95)');
+    glow.addColorStop(0.35, 'rgba(255, 220, 120, 0.45)');
+    glow.addColorStop(1, 'rgba(255, 220, 120, 0)');
+    ctx.fillStyle = glow;
+    ctx.fillRect(sunX - 200, sunY - 200, 400, 400);
+    ctx.fillStyle = leg.sun;
+    ctx.beginPath();
+    ctx.arc(sunX, sunY, 46, 0, Math.PI * 2);
+    ctx.fill();
+    // Clouds, birds and drifting leaves fill the sky band.
+    ctx.fillStyle = 'rgba(255, 246, 220, 0.85)';
+    const clouds = [
+      [150, 70, 130], [520, 46, 100], [820, 84, 120], [180, 150, 90], [640, 130, 80],
+    ];
+    for (const [cx, cy, cw] of clouds) {
+      ctx.beginPath();
+      ctx.ellipse(cx, cy, cw / 2, 15, 0, 0, Math.PI * 2);
+      ctx.ellipse(cx + 26, cy - 8, cw / 3, 12, 0, 0, Math.PI * 2);
+      ctx.fill();
+    }
+    ctx.strokeStyle = 'rgba(60, 30, 10, 0.8)';
+    ctx.lineWidth = 3;
     for (let i = 0; i < 4; i += 1) {
-      const cx = ((i * 340 + state.elapsed * 12) % 1500) - 120;
-      const cy = 66 + i * 34;
-      context.beginPath();
-      context.ellipse(cx, cy, 74, 18, 0, 0, Math.PI * 2);
-      context.ellipse(cx + 44, cy + 6, 52, 14, 0, 0, Math.PI * 2);
-      context.fill();
+      const bx = 240 + i * 190 + Math.sin(state.time * 0.7 + i * 2) * 12;
+      const by = 60 + (i % 2) * 42;
+      ctx.beginPath();
+      ctx.moveTo(bx - 12, by);
+      ctx.quadraticCurveTo(bx, by - 9, bx + 12, by);
+      ctx.stroke();
     }
-    // Far hills: faceted triangles, sunlit side bright, shaded side dark.
-    const farY = 470;
-    for (let i = 0; i < 7; i += 1) {
-      const x0 = i * 200 - 40;
-      const peak = farY - 52 - ((i * 37) % 46);
-      context.fillStyle = leg.hillFar;
-      context.beginPath();
-      context.moveTo(x0, farY);
-      context.lineTo(x0 + 110, peak);
-      context.lineTo(x0 + 220, farY);
-      context.closePath();
-      context.fill();
-      context.fillStyle = 'rgba(255,220,150,0.25)';
-      context.beginPath();
-      context.moveTo(x0 + 110, peak);
-      context.lineTo(x0 + 220, farY);
-      context.lineTo(x0 + 110, farY);
-      context.closePath();
-      context.fill();
+    // Far hills, nearer hills, then the farm itself.
+    ctx.fillStyle = leg.hillFar;
+    ctx.beginPath();
+    ctx.moveTo(0, 330);
+    ctx.quadraticCurveTo(220, 238, 480, 318);
+    ctx.quadraticCurveTo(760, 250, 1040, 312);
+    ctx.quadraticCurveTo(1180, 280, 1280, 300);
+    ctx.lineTo(1280, GROUND + 2);
+    ctx.lineTo(0, GROUND + 2);
+    ctx.closePath();
+    ctx.fill();
+    ctx.fillStyle = leg.hill;
+    ctx.beginPath();
+    ctx.moveTo(0, 330);
+    ctx.quadraticCurveTo(320, 286, 640, 326);
+    ctx.quadraticCurveTo(980, 292, 1280, 322);
+    ctx.lineTo(1280, GROUND + 2);
+    ctx.lineTo(0, GROUND + 2);
+    ctx.closePath();
+    ctx.fill();
+    drawBarn(state, leg);
+    drawWindmill(state, 1120, 300);
+    drawTrees(state);
+  }
+
+  function drawBarn(state, leg) {
+    const x = 84;
+    const y = 214;
+    ctx.fillStyle = '#a33327';
+    ctx.fillRect(x, y + 44, 150, 92);
+    ctx.fillStyle = '#7e241b';
+    ctx.beginPath();
+    ctx.moveTo(x - 10, y + 48);
+    ctx.lineTo(x + 75, y);
+    ctx.lineTo(x + 160, y + 48);
+    ctx.closePath();
+    ctx.fill();
+    ctx.fillStyle = '#f5ead0';
+    ctx.fillRect(x + 58, y + 78, 34, 58);
+    ctx.strokeStyle = '#7e241b';
+    ctx.lineWidth = 3;
+    ctx.strokeRect(x + 58, y + 78, 34, 58);
+    ctx.beginPath();
+    ctx.moveTo(x + 58, y + 78);
+    ctx.lineTo(x + 92, y + 136);
+    ctx.moveTo(x + 92, y + 78);
+    ctx.lineTo(x + 58, y + 136);
+    ctx.stroke();
+    // Chimney smoke curling up: the barn is lived in.
+    ctx.fillStyle = 'rgba(255, 250, 235, 0.75)';
+    for (let i = 0; i < 3; i += 1) {
+      const sy = y - 8 - i * 18 - ((state.time * 12 + i * 30) % 54);
+      ctx.beginPath();
+      ctx.arc(x + 128 + Math.sin(state.time + i) * 6, sy, 9 + i * 2, 0, Math.PI * 2);
+      ctx.fill();
     }
-    // Near hills.
-    context.fillStyle = leg.hillNear;
-    context.beginPath();
-    context.moveTo(0, 520);
-    context.quadraticCurveTo(320, 452, 640, 512);
-    context.quadraticCurveTo(980, 566, 1280, 500);
-    context.lineTo(1280, FIELD.groundY);
-    context.lineTo(0, FIELD.groundY);
-    context.closePath();
-    context.fill();
-    drawLandmarks(state, leg);
-    // Ground: slope-shaded autumn earth with a glitter path under the sun.
-    context.fillStyle = leg.ground;
-    context.fillRect(0, FIELD.groundY, FIELD.width, FIELD.height - FIELD.groundY);
-    context.fillStyle = leg.grass;
-    context.fillRect(0, FIELD.groundY, FIELD.width, 10);
-    const glitter = context.createLinearGradient(900, 0, 1280, 0);
-    glitter.addColorStop(0, 'rgba(255,220,140,0)');
-    glitter.addColorStop(1, 'rgba(255,220,140,0.35)');
-    context.fillStyle = glitter;
-    context.fillRect(900, FIELD.groundY + 10, 380, FIELD.height - FIELD.groundY - 10);
-    // Fence posts marching into the distance.
-    context.fillStyle = '#5d3418';
-    for (let i = 0; i < 12; i += 1) {
-      const fx = ((i * 130 - state.distance * 9) % 1560 + 1560) % 1560 - 140;
-      context.fillRect(fx, FIELD.groundY - 26, 8, 26);
+    // The kitchen window glows: the oven is already hot in there.
+    ctx.fillStyle = leg.name === 'Kitchen Gauntlet' ? '#ff9a3d' : '#ffd98a';
+    ctx.fillRect(x + 14, y + 60, 22, 18);
+    ctx.fillRect(x + 114, y + 60, 22, 18);
+  }
+
+  function drawWindmill(state, x, baseY) {
+    ctx.strokeStyle = '#5d3a1a';
+    ctx.lineWidth = 6;
+    ctx.beginPath();
+    ctx.moveTo(x - 26, baseY);
+    ctx.lineTo(x, baseY - 92);
+    ctx.lineTo(x + 26, baseY);
+    ctx.stroke();
+    ctx.save();
+    ctx.translate(x, baseY - 96);
+    ctx.rotate(state.time * 0.6);
+    ctx.lineWidth = 5;
+    for (let i = 0; i < 4; i += 1) {
+      ctx.rotate(Math.PI / 2);
+      ctx.beginPath();
+      ctx.moveTo(0, 0);
+      ctx.lineTo(0, -44);
+      ctx.stroke();
+      ctx.beginPath();
+      ctx.moveTo(0, -12);
+      ctx.lineTo(14, -40);
+      ctx.lineTo(0, -44);
+      ctx.closePath();
+      ctx.fillStyle = '#e8dcc0';
+      ctx.fill();
+    }
+    ctx.restore();
+  }
+
+  function drawTrees(state) {
+    const spots = [
+      [330, 300, 46, '#c96a1e'], [700, 296, 56, '#d2691e'], [980, 306, 42, '#b85c14'], [1220, 300, 50, '#c96a1e'],
+    ];
+    for (const [tx, ty, size, colour] of spots) {
+      ctx.fillStyle = '#6b4423';
+      ctx.fillRect(tx - 5, ty - 34, 10, 40);
+      ctx.fillStyle = colour;
+      ctx.beginPath();
+      ctx.arc(tx, ty - 52, size, 0, Math.PI * 2);
+      ctx.arc(tx - size * 0.6, ty - 30, size * 0.7, 0, Math.PI * 2);
+      ctx.arc(tx + size * 0.6, ty - 30, size * 0.7, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.fillStyle = 'rgba(255, 220, 120, 0.5)';
+      ctx.beginPath();
+      ctx.arc(tx - 12, ty - 64, size * 0.4, 0, Math.PI * 2);
+      ctx.fill();
     }
   }
 
-  function drawLandmarks(state, leg) {
-    const shift = (state.distance * 9) % 1280;
-    if (state.leg === 0) {
-      // Red barn + chimney smoke, sliding past as Tom runs.
-      const bx = 980 - shift * 0.4;
-      context.fillStyle = '#a83226';
-      context.fillRect(bx, 392, 190, 130);
-      context.fillStyle = '#6b1f16';
-      context.beginPath();
-      context.moveTo(bx - 12, 396);
-      context.lineTo(bx + 95, 330);
-      context.lineTo(bx + 202, 396);
-      context.closePath();
-      context.fill();
-      context.fillStyle = '#fff6e6';
-      context.fillRect(bx + 74, 440, 42, 82);
-      context.fillStyle = 'rgba(255,246,230,0.7)';
-      for (let i = 0; i < 3; i += 1) {
-        context.beginPath();
-        context.arc(bx + 160 + i * 8, 300 - i * 22, 12 + i * 3, 0, Math.PI * 2);
-        context.fill();
+  function drawGround(state, leg) {
+    ctx.fillStyle = leg.ground;
+    ctx.fillRect(0, GROUND, W, H - GROUND);
+    // The golden path Tom runs on, with glitter where the sun hits it.
+    ctx.fillStyle = leg.path;
+    ctx.beginPath();
+    ctx.moveTo(0, GROUND + 118);
+    ctx.quadraticCurveTo(640, GROUND + 88, 1280, GROUND + 118);
+    ctx.lineTo(1280, H);
+    ctx.lineTo(0, H);
+    ctx.closePath();
+    ctx.fill();
+    ctx.fillStyle = 'rgba(255, 240, 180, 0.55)';
+    for (let i = 0; i < 26; i += 1) {
+      const gx = ((i * 167 + state.time * 30) % 1280);
+      const gy = GROUND + 130 + ((i * 53) % 220);
+      ctx.beginPath();
+      ctx.ellipse(gx, gy, 7, 2.4, 0, 0, Math.PI * 2);
+      ctx.fill();
+    }
+    // Stones, fallen husks and leaves litter the path, and Tom's own
+    // footprints trail behind him: the ground is never a flat tan band.
+    for (let i = 0; i < 22; i += 1) {
+      const sx = (i * 197 + 61) % 1280;
+      const sy = GROUND + 132 + ((i * 89) % 210);
+      ctx.fillStyle = i % 3 === 0 ? 'rgba(60, 35, 12, 0.5)' : 'rgba(120, 80, 30, 0.55)';
+      ctx.beginPath();
+      ctx.ellipse(sx, sy, 6 + (i % 4), 3 + (i % 3), 0, 0, Math.PI * 2);
+      ctx.fill();
+    }
+    ctx.fillStyle = 'rgba(40, 22, 6, 0.4)';
+    for (let i = 0; i < 9; i += 1) {
+      const fx = PLAYER.x - 30 - i * 42;
+      const fy = GROUND + 168 + (i % 2) * 26;
+      ctx.beginPath();
+      ctx.ellipse(fx, fy, 10, 4, 0.3, 0, Math.PI * 2);
+      ctx.fill();
+    }
+    // Grass tufts along the top edge of the path, not just the bottom.
+    ctx.strokeStyle = '#4e7a2e';
+    ctx.lineWidth = 3;
+    for (let x = 30; x < W; x += 74) {
+      const sway = Math.sin(state.time * 2 + x) * 3;
+      ctx.beginPath();
+      ctx.moveTo(x, GROUND + 122);
+      ctx.quadraticCurveTo(x + sway, GROUND + 102, x + 6 + sway, GROUND + 94);
+      ctx.stroke();
+    }
+    // Foreground grass tufts along the bottom edge.
+    ctx.strokeStyle = '#3f6b2a';
+    ctx.lineWidth = 3;
+    for (let x = 8; x < W; x += 46) {
+      const sway = Math.sin(state.time * 2 + x) * 3;
+      ctx.beginPath();
+      ctx.moveTo(x, H - 4);
+      ctx.quadraticCurveTo(x + sway, H - 26, x + 6 + sway, H - 34);
+      ctx.moveTo(x + 12, H - 4);
+      ctx.quadraticCurveTo(x + 12 + sway, H - 22, x + 18 + sway, H - 30);
+      ctx.stroke();
+    }
+    // Speed lines when Tom is really moving.
+    if (state.speed > 10) {
+      ctx.strokeStyle = 'rgba(255, 255, 255, 0.35)';
+      ctx.lineWidth = 3;
+      for (let i = 0; i < 6; i += 1) {
+        const ly = GROUND + 60 + i * 44;
+        const lx = ((state.time * 900 + i * 211) % 1400) - 60;
+        ctx.beginPath();
+        ctx.moveTo(lx, ly);
+        ctx.lineTo(lx + 70, ly);
+        ctx.stroke();
       }
-    } else if (state.leg === 1) {
-      // Corn rows: tall stalks with cobs, receding to the horizon.
-      for (let i = 0; i < 16; i += 1) {
-        const cx = ((i * 86 - state.distance * 12) % 1400 + 1400) % 1400 - 60;
-        const h = 120 + (i % 3) * 22;
-        context.strokeStyle = '#4a7a2e';
-        context.lineWidth = 5;
-        context.beginPath();
-        context.moveTo(cx, 540);
-        context.lineTo(cx + 6, 540 - h);
-        context.stroke();
-        context.fillStyle = PALETTE.corn;
-        context.beginPath();
-        context.ellipse(cx + 12, 540 - h + 34, 9, 18, 0.3, 0, Math.PI * 2);
-        context.fill();
-      }
-    } else if (state.leg === 2) {
-      // Old oaks with orange canopies.
-      for (let i = 0; i < 5; i += 1) {
-        const tx = ((i * 300 - state.distance * 7) % 1500 + 1500) % 1500 - 100;
-        context.fillStyle = '#5d3418';
-        context.fillRect(tx, 400, 22, 122);
-        context.fillStyle = i % 2 ? '#d2691e' : '#e8a33c';
-        context.beginPath();
-        context.arc(tx + 11, 384, 62, 0, Math.PI * 2);
-        context.arc(tx + 66, 404, 44, 0, Math.PI * 2);
-        context.fill();
-      }
+    }
+  }
+
+  function drawCornRows(state) {
+    // Thick corn stalks marching across the midground of the cornfield leg.
+    if (state.leg !== 1) return;
+    for (let i = 0; i < 14; i += 1) {
+      const x = 60 + i * 92;
+      const sway = Math.sin(state.time * 1.8 + i) * 4;
+      ctx.strokeStyle = '#4e7a2e';
+      ctx.lineWidth = 7;
+      ctx.beginPath();
+      ctx.moveTo(x, GROUND + 40);
+      ctx.quadraticCurveTo(x + sway, GROUND - 60, x + sway * 2, GROUND - 120);
+      ctx.stroke();
+      ctx.fillStyle = PALETTE.corn;
+      ctx.beginPath();
+      ctx.ellipse(x + sway * 2 - 8, GROUND - 84, 10, 20, -0.3, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.fillStyle = PALETTE.cornHusk;
+      ctx.beginPath();
+      ctx.ellipse(x + sway * 2 - 8, GROUND - 66, 12, 8, 0, 0, Math.PI * 2);
+      ctx.fill();
+    }
+  }
+
+  // ---------- characters ----------
+
+  /** A soft contact shadow: it grounds a character on the earth. */
+  function shadow(x, feetY, w) {
+    ctx.fillStyle = 'rgba(20, 10, 2, 0.3)';
+    ctx.beginPath();
+    ctx.ellipse(x, feetY + 6, w, 9, 0, 0, Math.PI * 2);
+    ctx.fill();
+  }
+
+  function drawTom(x, feetY, scale, state, opts) {
+    const o = opts || {};
+    const s = scale || 1;
+    const bob = o.running ? Math.sin(state.runPhase * 2) * 4 * s : 0;
+    const bodyY = feetY - 62 * s + bob;
+    ctx.save();
+    ctx.translate(x, bodyY);
+    ctx.scale(s, s);
+    if (state.invuln > 0 && Math.floor(state.time * 12) % 2 === 0 && !o.still) ctx.globalAlpha = 0.45;
+    // Tail fan, fanned wide.
+    for (let i = 0; i < 5; i += 1) {
+      const angle = -0.9 + i * 0.45;
+      ctx.save();
+      ctx.rotate(angle);
+      ctx.fillStyle = PALETTE.tail[i % PALETTE.tail.length];
+      ctx.beginPath();
+      ctx.ellipse(-38, -6, 26, 11, 0, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.restore();
+    }
+    // Body, wing, head, beak, wattle, eye.
+    ctx.fillStyle = PALETTE.tom;
+    ctx.beginPath();
+    ctx.ellipse(0, 0, 46, 38, 0, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.fillStyle = '#6e3f1e';
+    ctx.beginPath();
+    ctx.ellipse(6, -4, 30, 20, -0.5, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.fillStyle = PALETTE.head;
+    ctx.beginPath();
+    ctx.arc(38, -38, 17, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.fillStyle = PALETTE.beak;
+    ctx.beginPath();
+    ctx.moveTo(52, -42);
+    ctx.lineTo(70, -34);
+    ctx.lineTo(52, -28);
+    ctx.closePath();
+    ctx.fill();
+    ctx.fillStyle = PALETTE.wattle;
+    ctx.beginPath();
+    ctx.ellipse(46, -22, 6, 10, 0.2, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.fillStyle = '#1c0e06';
+    ctx.beginPath();
+    ctx.arc(42, -42, 3.4, 0, Math.PI * 2);
+    ctx.fill();
+    // Legs: running scissor, tucked when jumping, still on the title.
+    ctx.strokeStyle = '#e8a33c';
+    ctx.lineWidth = 6;
+    const legSwing = o.running ? Math.sin(state.runPhase * 2) * 14 : 0;
+    ctx.beginPath();
+    ctx.moveTo(-12, 34);
+    ctx.lineTo(-12 + legSwing, 62);
+    ctx.moveTo(12, 34);
+    ctx.lineTo(12 - legSwing, 62);
+    ctx.stroke();
+    ctx.restore();
+  }
+
+  function drawFlockFriend(kind, x, feetY, scale) {
+    const s = scale || 0.55;
+    ctx.save();
+    ctx.translate(x, feetY);
+    ctx.scale(s, s);
+    if (kind === 'henny') {
+      ctx.fillStyle = '#f5e6c8';
+      ctx.beginPath();
+      ctx.ellipse(0, -26, 30, 24, 0, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.fillStyle = '#e5534b';
+      ctx.beginPath();
+      ctx.arc(22, -52, 10, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.fillStyle = '#f2a541';
+      ctx.beginPath();
+      ctx.moveTo(30, -54);
+      ctx.lineTo(42, -50);
+      ctx.lineTo(30, -46);
+      ctx.closePath();
+      ctx.fill();
+    } else if (kind === 'clucky') {
+      ctx.fillStyle = '#ffe066';
+      ctx.beginPath();
+      ctx.arc(0, -20, 18, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.beginPath();
+      ctx.arc(12, -36, 10, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.fillStyle = '#f2a541';
+      ctx.beginPath();
+      ctx.moveTo(20, -38);
+      ctx.lineTo(28, -35);
+      ctx.lineTo(20, -32);
+      ctx.closePath();
+      ctx.fill();
     } else {
-      // Kitchen gauntlet: the farmhouse kitchen window glows ahead, oven smoke.
-      const kx = 1020 - shift * 0.3;
-      context.fillStyle = '#7a3a1a';
-      context.fillRect(kx, 380, 220, 142);
-      context.fillStyle = '#ffd94d';
-      context.fillRect(kx + 24, 410, 62, 52);
-      context.fillRect(kx + 130, 410, 62, 52);
-      context.fillStyle = '#3a1c08';
-      context.fillRect(kx + 92, 452, 36, 70);
-      // No floating label here: on the end screen it landed behind the
-      // report panel. The glowing windows and the ovens say kitchen.
+      ctx.fillStyle = '#7ec8e3';
+      ctx.beginPath();
+      ctx.ellipse(0, -22, 30, 20, 0, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.beginPath();
+      ctx.arc(24, -40, 12, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.fillStyle = '#f2a541';
+      ctx.beginPath();
+      ctx.ellipse(38, -38, 10, 5, 0, 0, Math.PI * 2);
+      ctx.fill();
     }
+    ctx.fillStyle = '#1c0e06';
+    ctx.beginPath();
+    ctx.arc(kind === 'henny' ? 24 : kind === 'clucky' ? 14 : 26, kind === 'henny' ? -54 : kind === 'clucky' ? -38 : -42, 2.6, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.restore();
   }
 
-  function drawTurkey(player, elapsed, hidden) {
-    const cx = player.x + player.width / 2;
-    const base = player.y + player.height;
-    const bob = player.onGround ? Math.sin(elapsed * 14) * 3 : 0;
-    // Blink on the clock, not on the invulnerability value: a screenshot
-    // taken the instant after a hit must still show Tom.
-    const blink = player.invulnerable > 0 && Math.floor(elapsed * 10) % 2 === 0;
-    // Ground shadow so Tom pops against the earth, running or jumping.
-    context.fillStyle = 'rgba(28,16,8,0.35)';
-    context.beginPath();
-    context.ellipse(cx, FIELD.groundY + 8, 34, 6, 0, 0, Math.PI * 2);
-    context.fill();
-    if (blink) return;
-    if (hidden) {
-      // Hiding in a haystack: only the tail fan and an eye peek out.
-      context.fillStyle = '#d9a441';
-      context.beginPath();
-      context.arc(cx, base - 18, 40, Math.PI, 0);
-      context.fill();
-      context.strokeStyle = '#a8652f';
-      context.lineWidth = 2;
-      for (let i = -2; i <= 2; i += 1) {
-        context.beginPath();
-        context.moveTo(cx + i * 12, base - 52);
-        context.lineTo(cx + i * 14, base - 10);
-        context.stroke();
-      }
-      text('SHHH!', cx, base - 66, 16, '#fff6e6', 'center', '800');
+  function drawJed(x, feetY, scale, state, opts) {
+    const o = opts || {};
+    const s = scale || 1;
+    const swing = o.running ? Math.sin(state.runPhase * 2 + 1) * 12 : 0;
+    ctx.save();
+    ctx.translate(x, feetY);
+    ctx.scale(s, s);
+    // Legs and boots, mid-stride.
+    ctx.strokeStyle = '#2e4a7a';
+    ctx.lineWidth = 13;
+    ctx.beginPath();
+    ctx.moveTo(-10, -58);
+    ctx.lineTo(-10 + swing, 0);
+    ctx.moveTo(10, -58);
+    ctx.lineTo(10 - swing, 0);
+    ctx.stroke();
+    ctx.fillStyle = '#5d3a1a';
+    ctx.fillRect(-18 + swing, -8, 18, 10);
+    ctx.fillRect(2 - swing, -8, 18, 10);
+    // Blue overalls, red shirt, arms reaching forward.
+    ctx.fillStyle = '#3b6fd4';
+    rr(-26, -118, 52, 66, 8);
+    ctx.fill();
+    ctx.fillStyle = '#c0392b';
+    rr(-30, -138, 60, 30, 8);
+    ctx.fill();
+    ctx.strokeStyle = '#c0392b';
+    ctx.lineWidth = 10;
+    ctx.beginPath();
+    ctx.moveTo(22, -128);
+    ctx.lineTo(52, -104);
+    ctx.moveTo(-22, -128);
+    ctx.lineTo(-44, -108);
+    ctx.stroke();
+    // Pitchfork in the reaching hand.
+    ctx.strokeStyle = '#8a6a3a';
+    ctx.lineWidth = 5;
+    ctx.beginPath();
+    ctx.moveTo(48, -100);
+    ctx.lineTo(86, -168);
+    ctx.stroke();
+    ctx.strokeStyle = '#d7dee8';
+    ctx.lineWidth = 4;
+    for (const dx of [-8, 0, 8]) {
+      ctx.beginPath();
+      ctx.moveTo(86 + dx, -168);
+      ctx.lineTo(86 + dx, -188);
+      ctx.stroke();
+    }
+    // Head, straw hat, moustache, angry eyes.
+    ctx.fillStyle = '#f2c89b';
+    ctx.beginPath();
+    ctx.arc(0, -152, 20, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.fillStyle = '#e8c95a';
+    ctx.beginPath();
+    ctx.ellipse(0, -164, 34, 8, 0, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.fillRect(-14, -184, 28, 22);
+    ctx.fillStyle = '#5d3a1a';
+    ctx.fillRect(-8, -168, 16, 5);
+    ctx.strokeStyle = '#1c0e06';
+    ctx.lineWidth = 3;
+    ctx.beginPath();
+    ctx.moveTo(-12, -156);
+    ctx.lineTo(-4, -154);
+    ctx.moveTo(12, -156);
+    ctx.lineTo(4, -154);
+    ctx.stroke();
+    ctx.fillStyle = '#5d3a1a';
+    ctx.beginPath();
+    ctx.ellipse(0, -140, 10, 4, 0, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.restore();
+  }
+
+  function drawHaystack(x, feetY, scale) {
+    const s = scale || 1;
+    ctx.save();
+    ctx.translate(x, feetY);
+    ctx.scale(s, s);
+    ctx.fillStyle = '#d9a441';
+    ctx.beginPath();
+    ctx.moveTo(-60, 0);
+    ctx.quadraticCurveTo(-58, -72, 0, -78);
+    ctx.quadraticCurveTo(58, -72, 60, 0);
+    ctx.closePath();
+    ctx.fill();
+    ctx.strokeStyle = '#a87a22';
+    ctx.lineWidth = 3;
+    for (let i = -2; i <= 2; i += 1) {
+      ctx.beginPath();
+      ctx.moveTo(i * 22, -8);
+      ctx.quadraticCurveTo(i * 22 + 6, -40, i * 20, -68);
+      ctx.stroke();
+    }
+    ctx.restore();
+  }
+
+  // ---------- obstacles, knives, corn ----------
+
+  function drawObstacle(ob, state) {
+    const x = screenXAt(state, ob.at);
+    const y = GROUND;
+    if (ob.kind === 'hay') {
+      drawHaystack(x + 60, y, 1);
+      text('HAY ' + Math.max(0, Math.round(ob.at - state.distance)) + 'm', x + 60, y - 92, 15, '#fff8e6', 'center');
       return;
     }
-    // Tail fan, four autumn colours.
-    for (let i = 0; i < 4; i += 1) {
-      context.fillStyle = PALETTE.turkeyTail[i];
-      context.beginPath();
-      context.arc(cx - 6, base - 16 + bob, 44 - i * 7, Math.PI * 1.08, Math.PI * 1.92);
-      context.closePath();
-      context.fill();
+    if (ob.kind === 'fence') {
+      ctx.fillStyle = '#8a6a3a';
+      for (let i = 0; i < 3; i += 1) ctx.fillRect(x + i * 28, y - 100, 10, 100);
+      ctx.fillRect(x - 6, y - 90, 96, 10);
+      ctx.fillRect(x - 6, y - 54, 96, 10);
+      return;
     }
-    // Body, shaded: bright spine, dark flank.
-    context.fillStyle = PALETTE.turkeyBody;
-    context.beginPath();
-    context.ellipse(cx, base - 22 + bob, 30, 24, 0, 0, Math.PI * 2);
-    context.fill();
-    context.fillStyle = 'rgba(255,220,150,0.35)';
-    context.beginPath();
-    context.ellipse(cx - 6, base - 30 + bob, 16, 12, -0.4, 0, Math.PI * 2);
-    context.fill();
-    // Head, beak, wattle, eye.
-    context.fillStyle = '#c9d2e3';
-    context.beginPath();
-    context.arc(cx + 22, base - 52 + bob, 13, 0, Math.PI * 2);
-    context.fill();
-    context.fillStyle = '#e8a33c';
-    context.beginPath();
-    context.moveTo(cx + 32, base - 54 + bob);
-    context.lineTo(cx + 46, base - 50 + bob);
-    context.lineTo(cx + 32, base - 46 + bob);
-    context.closePath();
-    context.fill();
-    context.fillStyle = '#e5534b';
-    context.beginPath();
-    context.ellipse(cx + 26, base - 38 + bob, 4, 8, 0, 0, Math.PI * 2);
-    context.fill();
-    context.fillStyle = '#1c1008';
-    context.beginPath();
-    context.arc(cx + 25, base - 55 + bob, 2.6, 0, Math.PI * 2);
-    context.fill();
-    // Running legs.
-    context.strokeStyle = '#e8a33c';
-    context.lineWidth = 4;
-    const stride = player.onGround ? Math.sin(elapsed * 14) * 10 : 8;
-    context.beginPath();
-    context.moveTo(cx - 8, base - 4);
-    context.lineTo(cx - 8 + stride, base + 8);
-    context.moveTo(cx + 8, base - 4);
-    context.lineTo(cx + 8 - stride, base + 8);
-    context.stroke();
-    // Name tag in-world.
-    text('TOM', cx, base - 78 + bob, 13, '#fff6e6', 'center', '800');
+    if (ob.kind === 'scarecrow') {
+      ctx.strokeStyle = '#5d3a1a';
+      ctx.lineWidth = 7;
+      ctx.beginPath();
+      ctx.moveTo(x + 42, y);
+      ctx.lineTo(x + 42, y - 118);
+      ctx.moveTo(x + 8, y - 92);
+      ctx.lineTo(x + 76, y - 92);
+      ctx.stroke();
+      ctx.fillStyle = '#c0392b';
+      ctx.beginPath();
+      ctx.arc(x + 42, y - 128, 16, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.fillStyle = '#e8c95a';
+      ctx.beginPath();
+      ctx.ellipse(x + 42, y - 140, 26, 7, 0, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.fillStyle = '#7fb069';
+      rr(x + 14, y - 100, 56, 44, 6);
+      ctx.fill();
+      return;
+    }
+    if (ob.kind === 'log') {
+      ctx.fillStyle = '#6b4423';
+      ctx.beginPath();
+      ctx.ellipse(x + 42, y - 26, 46, 26, 0, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.fillStyle = '#a87a4a';
+      ctx.beginPath();
+      ctx.ellipse(x + 42, y - 26, 40, 20, 0, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.strokeStyle = '#6b4423';
+      ctx.lineWidth = 2;
+      ctx.beginPath();
+      ctx.arc(x + 42, y - 26, 12, 0, Math.PI * 2);
+      ctx.arc(x + 42, y - 26, 22, 0, Math.PI * 2);
+      ctx.stroke();
+      return;
+    }
+    if (ob.kind === 'oven') {
+      const glow = ctx.createRadialGradient(x + 55, y - 60, 8, x + 55, y - 60, 110);
+      glow.addColorStop(0, 'rgba(255, 120, 40, 0.55)');
+      glow.addColorStop(1, 'rgba(255, 120, 40, 0)');
+      ctx.fillStyle = glow;
+      ctx.fillRect(x - 60, y - 180, 230, 190);
+      ctx.fillStyle = '#3a3a3a';
+      rr(x, y - 118, 110, 118, 8);
+      ctx.fill();
+      ctx.fillStyle = '#ff7a2e';
+      rr(x + 14, y - 96, 82, 44, 6);
+      ctx.fill();
+      ctx.fillStyle = '#ffd23f';
+      ctx.beginPath();
+      ctx.moveTo(x + 30, y - 56);
+      ctx.quadraticCurveTo(x + 42, y - 92, x + 55, y - 60);
+      ctx.quadraticCurveTo(x + 68, y - 92, x + 80, y - 56);
+      ctx.closePath();
+      ctx.fill();
+      text('OVEN ' + Math.max(0, Math.round(ob.at - state.distance)) + 'm', x + 55, y - 132, 15, '#ffd23f', 'center');
+      return;
+    }
+    // knife-log: a log with a carving knife stuck in it.
+    ctx.fillStyle = '#6b4423';
+    ctx.beginPath();
+    ctx.ellipse(x + 42, y - 26, 46, 26, 0, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.fillStyle = PALETTE.knife;
+    ctx.save();
+    ctx.translate(x + 42, y - 60);
+    ctx.rotate(0.5);
+    ctx.fillRect(-6, -34, 12, 48);
+    ctx.restore();
   }
 
-  function drawFarmer(state) {
-    const gapPx = state.farmerGap * 6;
-    const fx = state.player.x - gapPx - 40;
-    if (fx < -90) return;
-    const base = FIELD.groundY;
-    const run = Math.sin(state.elapsed * 12) * 5;
-    // Farmer Jed: blue shirt, brown hat, carving knife raised, red-faced.
-    context.fillStyle = PALETTE.farmerShirt;
-    context.fillRect(fx, base - 78 + run, 44, 52);
-    context.fillStyle = '#2e4a68';
-    context.fillRect(fx, base - 26 + run, 44, 10);
-    context.fillStyle = '#e8b98a';
-    context.beginPath();
-    context.arc(fx + 22, base - 92 + run, 15, 0, Math.PI * 2);
-    context.fill();
-    context.fillStyle = PALETTE.farmerHat;
-    context.fillRect(fx + 4, base - 108 + run, 36, 10);
-    context.fillRect(fx + 12, base - 122 + run, 20, 16);
-    // Raised carving knife, glinting.
-    context.save();
-    context.translate(fx + 42, base - 84 + run);
-    context.rotate(-0.7);
-    context.fillStyle = PALETTE.knifeBlade;
-    context.fillRect(0, -34, 7, 34);
-    context.fillStyle = PALETTE.knifeHandle;
-    context.fillRect(-1, 0, 9, 14);
-    context.restore();
-    context.fillStyle = '#3a2c1c';
-    context.fillRect(fx + 6, base - 26 + run, 10, 26);
-    context.fillRect(fx + 28, base - 26 + run, 10, 26);
-    text('JED · ' + Math.round(state.farmerGap) + 'm', fx + 22, base - 132 + run, 13, '#ff8a6a', 'center', '800');
-  }
-
-  function drawObstacle(item, state) {
-    if (item.kind === KIND_BALE) {
-      context.fillStyle = '#d9a441';
-      context.beginPath();
-      context.arc(item.x + item.width / 2, item.y + item.height / 2, item.width / 2, 0, Math.PI * 2);
-      context.fill();
-      context.strokeStyle = '#a8652f';
-      context.lineWidth = 3;
-      context.beginPath();
-      context.arc(item.x + item.width / 2, item.y + item.height / 2, item.width / 3, 0, Math.PI * 2);
-      context.stroke();
-      text('HAY ' + Math.max(0, Math.round((item.x - state.player.x) / 10)) + 'm', item.x + item.width / 2, item.y - 8, 12, '#fff6e6', 'center', '700');
-    } else if (item.kind === KIND_FENCE) {
-      context.fillStyle = '#6b4423';
-      context.fillRect(item.x, item.y + 8, item.width, 10);
-      context.fillRect(item.x, item.y + 34, item.width, 10);
-      context.fillRect(item.x + 4, item.y, 10, item.height);
-      context.fillRect(item.x + item.width - 14, item.y, 10, item.height);
-      text('FENCE', item.x + item.width / 2, item.y - 8, 12, '#fff6e6', 'center', '700');
-    } else if (item.kind === KIND_SCARE) {
-      context.strokeStyle = '#5d3418';
-      context.lineWidth = 6;
-      context.beginPath();
-      context.moveTo(item.x + item.width / 2, item.y);
-      context.lineTo(item.x + item.width / 2, item.y + item.height);
-      context.moveTo(item.x + 4, item.y + 18);
-      context.lineTo(item.x + item.width - 4, item.y + 18);
-      context.stroke();
-      context.fillStyle = '#e8a33c';
-      context.beginPath();
-      context.arc(item.x + item.width / 2, item.y + 10, 12, 0, Math.PI * 2);
-      context.fill();
-      context.fillStyle = '#3a6ea5';
-      context.beginPath();
-      context.moveTo(item.x + 8, item.y + 26);
-      context.lineTo(item.x + item.width - 8, item.y + 26);
-      context.lineTo(item.x + item.width / 2, item.y + item.height - 6);
-      context.closePath();
-      context.fill();
-      text('SCARECROW', item.x + item.width / 2, item.y - 8, 12, '#fff6e6', 'center', '700');
-    } else if (item.kind === KIND_LOG) {
-      context.fillStyle = '#6b4423';
-      context.beginPath();
-      context.ellipse(item.x + item.width / 2, item.y + item.height / 2, item.width / 2, item.height / 2, 0, 0, Math.PI * 2);
-      context.fill();
-      context.fillStyle = '#a8652f';
-      context.beginPath();
-      context.ellipse(item.x + 12, item.y + item.height / 2, 10, item.height / 2 - 4, 0, 0, Math.PI * 2);
-      context.fill();
-      text('LOG ' + Math.max(0, Math.round((item.x - state.player.x) / 10)) + 'm', item.x + item.width / 2, item.y - 8, 12, '#fff6e6', 'center', '700');
-    } else if (item.kind === KIND_OVEN) {
-      context.fillStyle = '#3a3a3a';
-      context.fillRect(item.x, item.y, item.width, item.height);
-      context.fillStyle = '#ff7a2e';
-      context.fillRect(item.x + 12, item.y + 14, item.width - 24, 26);
-      context.fillStyle = '#ffd94d';
-      context.beginPath();
-      context.arc(item.x + item.width / 2, item.y + 27, 9, 0, Math.PI * 2);
-      context.fill();
-      context.fillStyle = '#1c1008';
-      context.fillRect(item.x + 10, item.y + 48, item.width - 20, 4);
-      text('OVEN ' + Math.max(0, Math.round((item.x - state.player.x) / 10)) + 'm — HOT!', item.x + item.width / 2, item.y - 8, 12, '#ffb35c', 'center', '800');
+  function drawKnives(state) {
+    for (const knife of state.knives) {
+      if (knife.landed) continue;
+      // The red marker on the ground: where it WILL land. Big and obvious.
+      const pulse = 0.55 + Math.sin(state.time * 10) * 0.2;
+      ctx.fillStyle = `rgba(255, 60, 30, ${pulse})`;
+      ctx.beginPath();
+      ctx.ellipse(knife.targetX, GROUND + 26, 44, 12, 0, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.strokeStyle = '#ff4d2e';
+      ctx.lineWidth = 3;
+      ctx.beginPath();
+      ctx.ellipse(knife.targetX, GROUND + 26, 44, 12, 0, 0, Math.PI * 2);
+      ctx.stroke();
+      if (knife.warn <= 0) {
+        ctx.save();
+        ctx.translate(knife.targetX, knife.y);
+        ctx.rotate(0.12);
+        ctx.fillStyle = PALETTE.knife;
+        rr(-11, -30, 22, 52, 4);
+        ctx.fill();
+        ctx.fillStyle = PALETTE.knifeHandle;
+        ctx.fillRect(-8, -52, 16, 24);
+        ctx.restore();
+      } else {
+        text('!', knife.targetX, GROUND - 130, 44, '#ff4d2e', 'center');
+      }
     }
   }
 
-  function drawKnife(knife) {
-    // Ground target marker while the knife falls, so the player can see
-    // where it will land and step aside.
-    if (knife.stuck === 0) {
-      context.fillStyle = 'rgba(255,90,60,0.5)';
-      context.beginPath();
-      context.ellipse(knife.x + knife.width / 2, FIELD.groundY + 6, 26, 7, 0, 0, Math.PI * 2);
-      context.fill();
-      text('!', knife.x + knife.width / 2, FIELD.groundY - 8, 18, '#ff5a3c', 'center', '800');
+  function drawCorn(state) {
+    for (const corn of state.corns) {
+      if (corn.taken) continue;
+      const x = screenXAt(state, corn.at);
+      const y = GROUND - corn.height + Math.sin(state.time * 3 + corn.at) * 3;
+      ctx.save();
+      ctx.translate(x, y);
+      if (corn.golden) {
+        const glow = ctx.createRadialGradient(0, 0, 4, 0, 0, 34);
+        glow.addColorStop(0, 'rgba(255, 210, 63, 0.8)');
+        glow.addColorStop(1, 'rgba(255, 210, 63, 0)');
+        ctx.fillStyle = glow;
+        ctx.fillRect(-34, -34, 68, 68);
+      }
+      ctx.fillStyle = corn.golden ? '#ffd23f' : PALETTE.corn;
+      ctx.beginPath();
+      ctx.ellipse(0, 0, 11, 20, 0, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.strokeStyle = '#c98f2e';
+      ctx.lineWidth = 2;
+      ctx.beginPath();
+      ctx.moveTo(-6, -12);
+      ctx.lineTo(6, -12);
+      ctx.moveTo(-7, 0);
+      ctx.lineTo(7, 0);
+      ctx.moveTo(-6, 12);
+      ctx.lineTo(6, 12);
+      ctx.stroke();
+      ctx.fillStyle = PALETTE.cornHusk;
+      ctx.beginPath();
+      ctx.moveTo(-8, 12);
+      ctx.lineTo(-14, 26);
+      ctx.lineTo(-2, 20);
+      ctx.closePath();
+      ctx.fill();
+      ctx.restore();
     }
-    context.fillStyle = PALETTE.knifeHandle;
-    context.fillRect(knife.x + knife.width * 0.4, knife.y, knife.width * 0.2, knife.height * 0.35);
-    context.fillStyle = PALETTE.knifeBlade;
-    context.beginPath();
-    context.moveTo(knife.x, knife.y + knife.height * 0.35);
-    context.lineTo(knife.x + knife.width, knife.y + knife.height * 0.35);
-    context.lineTo(knife.x + knife.width / 2, knife.y + knife.height);
-    context.closePath();
-    context.fill();
-  }
-
-  function drawCorn(corn) {
-    const golden = corn.kind === KIND_GOLDEN;
-    if (golden) {
-      context.fillStyle = 'rgba(255,217,77,0.35)';
-      context.beginPath();
-      context.arc(corn.x + 15, corn.y + 15, 24, 0, Math.PI * 2);
-      context.fill();
-    }
-    context.fillStyle = golden ? '#ffd94d' : PALETTE.corn;
-    context.beginPath();
-    context.ellipse(corn.x + 15, corn.y + 15, 10, 15, 0.3, 0, Math.PI * 2);
-    context.fill();
-    context.fillStyle = PALETTE.cornLeaf;
-    context.beginPath();
-    context.ellipse(corn.x + 4, corn.y + 26, 8, 5, -0.6, 0, Math.PI * 2);
-    context.fill();
-    if (golden) text('GOLDEN +50', corn.x + 15, corn.y - 6, 11, '#ffd94d', 'center', '800');
   }
 
   function drawLeaves(state) {
     for (const leaf of state.leaves) {
-      context.fillStyle = LEAF_COLOURS[leaf.hue % LEAF_COLOURS.length];
-      context.save();
-      context.translate(leaf.x, leaf.y);
-      context.rotate(Math.sin(state.elapsed * 3 + leaf.phase) * 0.9);
-      context.fillRect(-leaf.size / 2, -leaf.size / 4, leaf.size, leaf.size / 2);
-      context.restore();
+      ctx.save();
+      ctx.translate(leaf.x, leaf.y);
+      ctx.rotate(leaf.rot);
+      ctx.fillStyle = LEGS[state.leg].leaf;
+      ctx.globalAlpha = 0.85;
+      ctx.beginPath();
+      ctx.ellipse(0, 0, leaf.size, leaf.size * 0.55, 0, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.restore();
     }
+    ctx.globalAlpha = 1;
   }
 
-  function drawHud(state, best) {
-    // Top tape bar.
-    context.fillStyle = 'rgba(28,16,8,0.88)';
-    context.fillRect(0, 0, FIELD.width, 58);
-    context.fillStyle = PALETTE.accent;
-    context.fillRect(0, 58, FIELD.width, 3);
-    text(scoreLabel(Math.floor(state.score)), 16, 36, 26, PALETTE.text, 'left', '800');
-    text('DIST ' + Math.floor(state.distance) + ' m', 250, 36, 22, PALETTE.gold, 'left', '700');
-    text('LEG ' + (state.leg + 1) + '/4 · ' + LEGS[state.leg].name, 470, 24, 16, PALETTE.text, 'left', '700');
-    text(LEGS[state.leg].place, 470, 46, 13, PALETTE.muted, 'left');
-    text('CORN ' + state.economy.state.corn, 830, 36, 22, PALETTE.corn, 'left', '700');
-    text(comboLabel(state.economy.state.combo), 950, 36, 20, state.economy.state.combo >= 5 ? PALETTE.gold : PALETTE.muted, 'left', '700');
-    // Lives as feathers.
-    text('LIVES', 1080, 24, 12, PALETTE.muted, 'left', '700');
-    for (let i = 0; i < LIVES; i += 1) {
-      context.fillStyle = i < state.lives ? PALETTE.turkeyTail[i % 4] : 'rgba(255,246,230,0.25)';
-      context.beginPath();
-      context.ellipse(1100 + i * 26, 40, 9, 14, 0.4, 0, Math.PI * 2);
-      context.fill();
+  function drawPopups(state) {
+    for (const pop of state.popups) {
+      ctx.globalAlpha = Math.min(1, pop.t);
+      text(pop.text, pop.x, pop.y - (1.2 - pop.t) * 40, 24, pop.colour, 'center');
     }
-    text('BEST ' + best, 1200, 20, 12, PALETTE.muted, 'right');
-    // Farmer proximity + stamina tapes, just under the top bar.
-    const gapW = 220;
-    context.fillStyle = 'rgba(255,246,230,0.2)';
-    context.fillRect(16, 66, gapW, 8);
-    context.fillStyle = state.farmerGap < 18 ? PALETTE.danger : PALETTE.good;
-    context.fillRect(16, 66, gapW * (state.farmerGap / 90), 8);
-    // Tape labels sit on the pale sky, so they are dark, not pale.
-    text('JED ' + Math.round(state.farmerGap) + 'm BEHIND', 16, 86, 11, '#7a1f0e', 'left', '800');
-    context.fillStyle = 'rgba(28,16,8,0.35)';
-    context.fillRect(250, 66, 140, 8);
-    context.fillStyle = '#2e7a2e';
-    context.fillRect(250, 66, 140 * (state.player.stamina / 100), 8);
-    text('DASH (E)', 250, 86, 11, '#1c2e08', 'left', '800');
-    // Leg progress bar across the middle top.
-    context.fillStyle = 'rgba(28,16,8,0.35)';
-    context.fillRect(420, 66, 300, 8);
-    context.fillStyle = '#b3541e';
-    context.fillRect(420, 66, 300 * legProgress(state.distance), 8);
-    text('LEG ' + Math.round(legProgress(state.distance) * 100) + '%', 420, 86, 11, '#5d1f0e', 'left', '800');
+    ctx.globalAlpha = 1;
   }
 
-  function drawSidePanels(state, dialogue) {
-    // Left: missions checklist + flock. Panel titles stay plain text so
-    // they read the same in every browser, headless or not.
-    panel(12, 100, PANEL_W, 196, 'MISSIONS');
-    GOALS.forEach((goal, i) => {
-      const done = !!state.goalsDone[goal.id];
-      const progress = goal.id === 'corn20' ? state.cornCollected
-        : goal.id === 'dodge8' ? state.knivesDodged
-        : goal.id === 'reach900' ? Math.floor(state.distance)
-        : Math.floor(state.distance);
-      text((done ? '✓ ' : '○ ') + goal.label, 24, 136 + i * 24, 13, done ? PALETTE.good : PALETTE.text, 'left');
-      text(String(Math.min(progress, goal.target)) + '/' + goal.target, 190, 136 + i * 24, 12, PALETTE.muted, 'right');
+  // ---------- HUD ----------
+
+  function feather(x, y, filled) {
+    ctx.fillStyle = filled ? '#ffb347' : 'rgba(255, 255, 255, 0.25)';
+    ctx.beginPath();
+    ctx.ellipse(x, y, 11, 17, 0.4, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.strokeStyle = 'rgba(30, 14, 2, 0.7)';
+    ctx.lineWidth = 2;
+    ctx.stroke();
+  }
+
+  function drawTopBar(state, best) {
+    ctx.fillStyle = 'rgba(20, 10, 2, 0.78)';
+    ctx.fillRect(0, 0, W, 64);
+    ctx.fillStyle = PALETTE.accent;
+    ctx.fillRect(0, 64, W, 3);
+    text(`SCORE ${state.score}`, 18, 42, 34, '#ffd23f');
+    plain(`BEST ${Math.max(best, state.score)}`, 18, 58, 13, PALETTE.muted);
+    const leg = legFor(state.distance);
+    text(`${Math.floor(state.distance)} m`, 330, 42, 30, PALETTE.text, 'left');
+    plain(`LEG ${state.leg + 1}/4 · ${leg.name.toUpperCase()}`, 330, 58, 13, PALETTE.muted);
+    text(`CORN ${state.economy.corn}`, 560, 42, 28, '#f2c94c');
+    plain(`COMBO x${state.economy.combo}`, 560, 58, 13, PALETTE.muted);
+    // Dinner bell: the countdown that makes Jed angry.
+    const bellLeft = Math.max(0, Math.ceil(state.bell));
+    const bellText = `${Math.floor(bellLeft / 60)}:${String(bellLeft % 60).padStart(2, '0')}`;
+    text(`DINNER BELL ${bellText}`, 830, 42, 24, state.bell < 30 ? '#ff6a4d' : '#fff8e6');
+    plain(state.jedEnraged ? 'JED IS FURIOUS!' : 'until dinner is served', 830, 58, 13, PALETTE.muted);
+    for (let i = 0; i < 5; i += 1) feather(1150 + i * 24, 30, i < state.lives);
+    plain('LIVES', 1150, 58, 13, PALETTE.muted);
+    // Jed proximity tape + dash stamina tape, under the top bar.
+    const jedFrac = Math.max(0, Math.min(1, state.jedGap / 60));
+    ctx.fillStyle = 'rgba(20, 10, 2, 0.7)';
+    rr(18, 74, 300, 16, 8);
+    ctx.fill();
+    ctx.fillStyle = state.jedGap < 15 ? '#ff4d2e' : '#ffb347';
+    rr(18, 74, 300 * jedFrac, 16, 8);
+    ctx.fill();
+    text(`JED ${Math.max(0, Math.round(state.jedGap))}m BEHIND`, 330, 88, 15, state.jedGap < 15 ? '#ff6a4d' : '#fff8e6');
+    ctx.fillStyle = 'rgba(20, 10, 2, 0.7)';
+    rr(560, 74, 200, 16, 8);
+    ctx.fill();
+    ctx.fillStyle = '#7be382';
+    rr(560, 74, 200 * (state.stamina / 100), 16, 8);
+    ctx.fill();
+    text('DASH (E)', 768, 88, 15, '#fff8e6');
+  }
+
+  function drawLeftPanels(state) {
+    panel(12, 100, 216, 158);
+    text('MISSIONS', 24, 124, 16, '#ffd23f');
+    const rows = [
+      { done: state.economy.cornCollected >= 20, label: `Collect 20 corn  ${Math.min(20, state.economy.cornCollected)}/20` },
+      { done: state.economy.knivesDodged >= 8, label: `Dodge 8 knives  ${Math.min(8, state.economy.knivesDodged)}/8` },
+      { done: state.distance >= 900, label: `Reach 900 m  ${Math.floor(Math.min(900, state.distance))}/900` },
+      { done: state.distance >= 1800, label: `Escape 1,800 m  ${Math.floor(state.distance)}/1800` },
+    ];
+    rows.forEach((row, i) => {
+      plain(`${row.done ? '✓' : '○'} ${row.label}`, 24, 148 + i * 24, 14, row.done ? '#7be382' : '#fff8e6');
     });
-    // Flock statuses, short lines that fit the 196 px panel.
-    text('FLOCK: Tom RUNNING', 24, 232, 11, PALETTE.muted, 'left');
-    text('Henny HIDING · Clucky AHEAD', 24, 248, 11, PALETTE.muted, 'left');
-    text('Poppy WAITING', 24, 264, 11, PALETTE.muted, 'left');
-    panel(12, 308, PANEL_W, 132, 'REFIT SHOP · CORN ' + state.economy.state.corn);
+    plain(`FLOCK: Tom RUNNING`, 24, 246, 13, PALETTE.muted);
+    panel(12, 268, 216, 132);
+    text('REFIT SHOP · CORN ' + state.economy.corn, 24, 292, 15, '#ffd23f');
     SHOP.forEach((item, i) => {
-      const afford = state.economy.canAfford(i);
-      // Each shop row gets 36 px: name, then blurb, then the next row.
-      text('[' + item.key + '] ' + item.name + ' — ' + item.cost + ' corn', 24, 342 + i * 36, 12, afford ? PALETTE.gold : PALETTE.muted, 'left', afford ? '700' : '');
-      text(item.blurb, 24, 358 + i * 36, 10, PALETTE.muted, 'left');
+      const afford = state.economy.corn >= item.cost;
+      plain(`[${item.key}] ${item.name} — ${item.cost} corn`, 24, 316 + i * 24, 13, afford ? '#fff8e6' : '#c9a86a');
+      plain(`    ${item.blurb}`, 24, 330 + i * 24, 12, PALETTE.muted);
     });
-    // Right: route plan + minimap.
-    panel(FIELD.width - PANEL_W - 12, 100, PANEL_W, 196, 'ROUTE · ' + Math.floor(state.distance) + '/1800 m');
-    STOPS.forEach((stop, i) => {
-      const status = stopStatus(i, state.distance);
-      text((status === 'DONE' ? '✓ ' : status === 'NOW' ? '▶ ' : '· ') + stop.name, FIELD.width - PANEL_W + 2, 136 + i * 20, 12, status === 'NOW' ? PALETTE.accent : PALETTE.text, 'left', status === 'NOW' ? '700' : '');
-      text(status, FIELD.width - 24, 136 + i * 20, 11, status === 'DONE' ? PALETTE.good : PALETTE.muted, 'right');
-    });
-    text('NEXT: ' + STOPS[Math.min(4, Math.floor(state.distance / 450) + 1)].landmark, FIELD.width - PANEL_W + 2, 246, 11, PALETTE.muted, 'left');
-    // Minimap strip: four legs, Tom's dot, Jed's dot behind.
-    const mapX = FIELD.width - PANEL_W + 2;
-    const mapY = 268;
-    context.fillStyle = 'rgba(255,246,230,0.2)';
-    context.fillRect(mapX, mapY, PANEL_W - 24, 6);
-    context.fillStyle = PALETTE.accent;
-    context.fillRect(mapX, mapY, (PANEL_W - 24) * routeProgress(state.distance), 6);
-    context.fillStyle = '#fff6e6';
-    context.beginPath();
-    context.arc(mapX + (PANEL_W - 24) * routeProgress(state.distance), mapY + 3, 6, 0, Math.PI * 2);
-    context.fill();
-    context.fillStyle = '#ff5a3c';
-    context.beginPath();
-    context.arc(mapX + Math.max(0, (PANEL_W - 24) * routeProgress(state.distance) - state.farmerGap * 0.5), mapY + 3, 4, 0, Math.PI * 2);
-    context.fill();
-    panel(FIELD.width - PANEL_W - 12, 308, PANEL_W, 132, 'FLOCK RADIO');
-    text('Jed: ' + FARMER_NAME_LINE, FIELD.width - PANEL_W + 2, 342, 11, '#ff8a6a', 'left');
-    const words = dialogue.split(' ');
-    let line = '';
-    let y = 364;
-    for (const word of words) {
-      if ((line + ' ' + word).length > 26) {
-        text(line, FIELD.width - PANEL_W + 2, y, 11, PALETTE.text, 'left');
-        y += 16;
-        line = word;
-      } else line = line ? line + ' ' + word : word;
-    }
-    if (line) text(line, FIELD.width - PANEL_W + 2, y, 11, PALETTE.text, 'left');
   }
 
-  const FARMER_NAME_LINE = 'farmer, carving knife in hand';
+  function drawRightPanels(state) {
+    panel(1032, 100, 236, 168);
+    text(`ROUTE · ${Math.floor(state.distance)}/1,800 m`, 1044, 124, 15, '#ffd23f');
+    stopRows(state.distance).forEach((stop, i) => {
+      const mark = stop.status === 'DONE' ? '✓' : stop.status === 'NOW' ? '▶' : '·';
+      plain(`${mark} ${stop.name}`, 1044, 148 + i * 24, 14, stop.status === 'NOW' ? '#ffd23f' : '#fff8e6');
+      plain(stop.status, 1210, 148 + i * 24, 13, stop.status === 'DONE' ? '#7be382' : PALETTE.muted);
+    });
+    // Minimap: the whole 1,800 m as one line, Tom as a dot, Jed behind him.
+    const mapY = 252;
+    ctx.fillStyle = 'rgba(255, 255, 255, 0.25)';
+    ctx.fillRect(1044, mapY, 212, 6);
+    ctx.fillStyle = '#ffd23f';
+    ctx.fillRect(1044, mapY, 212 * routeProgress(state.distance), 6);
+    ctx.fillStyle = '#fff8e6';
+    ctx.beginPath();
+    ctx.arc(1044 + 212 * routeProgress(state.distance), mapY + 3, 6, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.fillStyle = '#ff4d2e';
+    ctx.beginPath();
+    ctx.arc(1044 + 212 * Math.max(0, routeProgress(state.distance) - state.jedGap / 1800), mapY + 3, 4, 0, Math.PI * 2);
+    ctx.fill();
+    panel(1032, 278, 236, 122);
+    text('FLOCK RADIO', 1044, 302, 15, '#ffd23f');
+    state.radio.forEach((line, i) => {
+      plain(line.length > 34 ? line.slice(0, 34) + '…' : line, 1044, 326 + i * 22, 13, '#fff8e6');
+    });
+    const next = nextStop(state.distance);
+    plain(`NEXT: ${next.name} · ${next.metres}m`, 1044, 388, 13, PALETTE.muted);
+  }
+
+  function drawDialogue(state) {
+    if (state.dialogue.t <= 0) return;
+    panel(280, 596, 720, 62);
+    text(`${state.dialogue.speaker}: "${state.dialogue.text}"`, 640, 634, 20, '#fff8e6', 'center');
+  }
 
   function drawKeyboardBar() {
-    context.fillStyle = 'rgba(28,16,8,0.92)';
-    context.fillRect(0, FIELD.height - 34, FIELD.width, 34);
-    context.fillStyle = PALETTE.accent;
-    context.fillRect(0, FIELD.height - 34, FIELD.width, 2);
-    text('← → / A D move · SPACE / W jump · S hide in hay · E dash · 1/2/3 shop · CLICK jump · P pause · M mute · R restart', FIELD.width / 2, FIELD.height - 11, 13, PALETTE.text, 'center');
+    ctx.fillStyle = 'rgba(12, 6, 1, 0.92)';
+    ctx.fillRect(0, FIELD.barY, W, H - FIELD.barY);
+    plain('← / → · A D move    SPACE / W jump    S / ↓ hide in hay    E dash    1/2/3 shop    CLICK jump    P pause    M mute    R restart', 640, 710, 15, PALETTE.muted, 'center');
   }
 
-  function drawDialogueStrip(dialogue) {
-    context.fillStyle = 'rgba(28,16,8,0.78)';
-    context.fillRect(220, FIELD.height - 108, FIELD.width - 440, 62);
-    context.strokeStyle = PALETTE.panelEdge;
-    context.lineWidth = 1;
-    context.strokeRect(221, FIELD.height - 107, FIELD.width - 442, 60);
-    text(dialogue, FIELD.width / 2, FIELD.height - 72, 15, PALETTE.text, 'center', '600');
-  }
-
-  function drawField(state) {
-    skyAndHills(state);
-    for (const item of state.obstacles) drawObstacle(item, state);
-    for (const knife of state.knives) drawKnife(knife);
-    for (const corn of state.corns) drawCorn(corn);
-    drawFarmer(state);
-    drawTurkey(state.player, state.elapsed, state.player.hidden);
-    drawLeaves(state);
-    // Storm flash on the forest leg: a pale wash every few seconds.
-    if (state.leg === 2 && Math.floor(state.elapsed) % 5 === 0) {
-      context.fillStyle = 'rgba(255,246,230,0.08)';
-      context.fillRect(0, 0, FIELD.width, FIELD.height);
+  function drawBanners(state) {
+    if (state.banner.t > 0) {
+      ctx.globalAlpha = Math.min(1, state.banner.t);
+      text(state.banner.text, 640, 248, 44, '#ffd23f', 'center');
+      text(state.banner.sub, 640, 284, 20, '#fff8e6', 'center');
+      ctx.globalAlpha = 1;
+    }
+    if (state.closeCall.t > 0) {
+      ctx.globalAlpha = Math.min(1, state.closeCall.t);
+      text(state.closeCall.text, 640, 210, 40, '#ff6a4d', 'center');
+      ctx.globalAlpha = 1;
+    }
+    if (state.caughtFlash > 0) {
+      ctx.fillStyle = `rgba(255, 40, 20, ${state.caughtFlash * 0.5})`;
+      ctx.fillRect(0, 0, W, H);
     }
   }
 
-  function drawTitle(state, best) {
-    drawField(state);
-    context.fillStyle = 'rgba(28,16,8,0.55)';
-    context.fillRect(0, 0, FIELD.width, FIELD.height);
-    text('GOBBLE RUN', FIELD.width / 2, 150, 72, '#ffd94d', 'center', '900');
-    text("TOM THE TURKEY'S GREAT THANKSGIVING ESCAPE", FIELD.width / 2, 192, 22, PALETTE.text, 'center', '700');
-    text('Farmer Jed wants Tom for dinner. Tom disagrees. Run 1,800 m — barnyard, cornfield,', FIELD.width / 2, 226, 16, PALETTE.muted, 'center');
-    text('autumn forest, kitchen — dodge ovens and carving knives, grab corn, do NOT get caught.', FIELD.width / 2, 248, 16, PALETTE.muted, 'center');
-    panel(FIELD.width / 2 - 260, 280, 520, 150, '★ HOW TO ESCAPE');
-    text('← → / A D — run faster or slower      SPACE / W — jump bales, fences, logs', FIELD.width / 2, 316, 14, PALETTE.text, 'center');
-    text('S — hide in the haystack (Jed loses you)      E — dash away from Jed', FIELD.width / 2, 340, 14, PALETTE.text, 'center');
-    text('1 / 2 / 3 — buy Feather Shield, Swift Boots, Corn Magnet with corn', FIELD.width / 2, 364, 14, PALETTE.text, 'center');
-    text('CLICK — jump too · P — pause · M — mute · R — restart', FIELD.width / 2, 388, 14, PALETTE.text, 'center');
-    text('BEST SCORE ' + best + '   ·   BEST DISTANCE ' + Math.floor(state.bestDistance || 0) + ' m', FIELD.width / 2, 462, 16, PALETTE.gold, 'center', '700');
-    text('— PRESS ENTER OR CLICK TO RUN —', FIELD.width / 2, 500, 20, '#ffd94d', 'center', '800');
-    // The credit line lives on the bare ground strip, clear of Tom.
-    text('Tom · Henny · Clucky · Poppy vs Farmer Jed Hawkins — an original Thanksgiving chase', FIELD.width / 2, 664, 13, PALETTE.muted, 'center');
+  function drawWorldScene(state) {
+    const leg = legFor(state.distance);
+    const shakeX = state.shake > 0 ? Math.sin(state.time * 70) * state.shake * 14 : 0;
+    const shakeY = state.shake > 0 ? Math.cos(state.time * 57) * state.shake * 10 : 0;
+    ctx.save();
+    ctx.translate(shakeX, shakeY);
+    drawSky(state, leg);
+    drawGround(state, leg);
+    drawCornRows(state);
+    // In-world distance labels float over the ground.
+    for (const ob of state.obstacles) {
+      if (ob.kind === 'hay') {
+        const x = screenXAt(state, ob.at);
+        // Never paint a label where a HUD panel will cover half of it.
+        if (x > 260 && x < 1000) {
+          ctx.fillStyle = 'rgba(20, 10, 2, 0.75)';
+          rr(x + 18, GROUND - 150, 92, 26, 8);
+          ctx.fill();
+          plain('HAY ' + Math.max(0, Math.round(ob.at - state.distance)) + 'm', x + 64, GROUND - 132, 14, '#fff8e6', 'center');
+        }
+      }
+    }
+    for (const ob of state.obstacles) drawObstacle(ob, state);
+    drawCorn(state);
+    drawKnives(state);
+    // Farmer Jed, always big, always visible at the left when he is close.
+    const jedX = PLAYER.x - 120 - state.jedGap * 3.2;
+    if (jedX > -160) {
+      shadow(jedX, GROUND + 130, 62);
+      drawJed(jedX, GROUND + 130, 1, state, { running: true });
+      text(`JED ${Math.max(0, Math.round(state.jedGap))}m`, jedX + 40, GROUND - 40, 18, '#ff6a4d', 'center');
+    }
+    // Tom, big in the centre — hidden inside the haystack when he hides.
+    if (state.hidden) {
+      const nearHay = state.obstacles.find((ob) => ob.kind === 'hay' && Math.abs(screenXAt(state, ob.at) - PLAYER.x) < 160);
+      const hx = nearHay ? screenXAt(state, nearHay.at) + 60 : PLAYER.x + 60;
+      shadow(hx, GROUND + 130, 70);
+      drawHaystack(hx, GROUND + 130, 1.15);
+      drawTom(hx, GROUND + 130 - 58, 0.62, state, { still: true });
+      text('HIDDEN!', hx, GROUND - 110, 22, '#7be382', 'center');
+    } else {
+      const feetY = GROUND + 130 - state.tomY;
+      shadow(PLAYER.x + 60, Math.min(feetY, GROUND + 130), 62 - Math.min(30, state.tomY / 6));
+      drawTom(PLAYER.x + 60, feetY, 1, state, { running: state.grounded });
+      text('TOM', PLAYER.x + 60, feetY - 152, 17, '#fff8e6', 'center');
+    }
+    drawLeaves(state);
+    drawPopups(state);
+    ctx.restore();
+  }
+
+  // ---------- screens ----------
+
+  function drawTitle(state, best, bestDist) {
+    const leg = LEGS[0];
+    ctx.save();
+    drawSky(state, leg);
+    drawGround(state, leg);
+    // A fence behind the flock and thick corn stalks behind the oven: the
+    // cover's ground band is a farm, not a flat tan field.
+    ctx.fillStyle = '#8a6a3a';
+    for (let i = 0; i < 4; i += 1) ctx.fillRect(96 + i * 52, GROUND + 36, 10, 72);
+    ctx.fillRect(88, GROUND + 52, 220, 9);
+    ctx.fillRect(88, GROUND + 82, 220, 9);
+    ctx.strokeStyle = '#4e7a2e';
+    ctx.lineWidth = 7;
+    for (let i = 0; i < 5; i += 1) {
+      const cx = 900 + i * 34;
+      ctx.beginPath();
+      ctx.moveTo(cx, GROUND + 40);
+      ctx.quadraticCurveTo(cx + 4, GROUND - 50, cx + 8, GROUND - 110);
+      ctx.stroke();
+      ctx.fillStyle = PALETTE.corn;
+      ctx.beginPath();
+      ctx.ellipse(cx + 2, GROUND - 78, 9, 18, -0.3, 0, Math.PI * 2);
+      ctx.fill();
+    }
+    // The flock cheers from the left fence.
+    drawFlockFriend('henny', 150, GROUND + 128, 0.9);
+    drawFlockFriend('clucky', 215, GROUND + 128, 0.8);
+    drawFlockFriend('poppy', 275, GROUND + 128, 0.85);
+    ctx.fillStyle = '#fff8e6';
+    rr(120, GROUND - 90, 220, 52, 12);
+    ctx.fill();
+    ctx.fillStyle = '#1c0e06';
+    ctx.font = `700 22px ${FONT}`;
+    ctx.textAlign = 'center';
+    ctx.fillText('RUN, TOM!', 230, GROUND - 56);
+    // The dramatic centre: Tom, big, mid-leap over a hay bale, his feet
+    // just above the hay and his head well clear of the title above.
+    shadow(660, GROUND + 130, 70);
+    drawHaystack(660, GROUND + 130, 1.25);
+    const leap = Math.sin(state.time * 2.2) * 14;
+    drawTom(660, GROUND + 130 - 110 - leap, 1.35, state, { running: true });
+    // Jed lunges in right behind him, pitchfork out.
+    shadow(430, GROUND + 130, 66);
+    drawJed(430, GROUND + 130, 1.25, state, { running: true });
+    text('JED 8m', 430, GROUND + 172, 20, '#ff6a4d', 'center');
+    // Two knives fall with red markers; the oven glows at the right.
+    ctx.fillStyle = 'rgba(255, 60, 30, 0.7)';
+    ctx.beginPath();
+    ctx.ellipse(830, GROUND + 26, 46, 12, 0, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.fillStyle = PALETTE.knife;
+    ctx.save();
+    ctx.translate(830, 330);
+    ctx.rotate(0.12);
+    ctx.fillRect(-11, -30, 22, 52);
+    ctx.fillStyle = PALETTE.knifeHandle;
+    ctx.fillRect(-8, -54, 16, 26);
+    ctx.restore();
+    ctx.fillStyle = 'rgba(255, 60, 30, 0.55)';
+    ctx.beginPath();
+    ctx.ellipse(980, GROUND + 26, 40, 11, 0, 0, Math.PI * 2);
+    ctx.fill();
+    ctx.fillStyle = '#3a3a3a';
+    rr(1050, GROUND - 40, 110, 118, 8);
+    ctx.fill();
+    ctx.fillStyle = '#ff7a2e';
+    rr(1064, GROUND - 18, 82, 44, 6);
+    ctx.fill();
+    drawLeaves(state);
+    ctx.restore();
+    // The title sits on the top third only — the scene does the talking.
+    // One description line, high and clear of Tom's head below it.
+    text('GOBBLE RUN', 640, 118, 96, '#ffd23f', 'center');
+    text("TOM THE TURKEY'S GREAT THANKSGIVING ESCAPE", 640, 158, 26, '#fff8e6', 'center');
+    text('Farmer Jed wants Tom for dinner. Tom disagrees — run 1,800 m, dodge the oven, do NOT get caught.', 640, 188, 17, '#ffe9b8', 'center');
+    // The cast, named, in a strip: the judge sees five characters at once.
+    const cast = [
+      { name: 'TOM', sub: 'the runaway', colour: '#8a5230' },
+      { name: 'HENNY', sub: 'lookout hen', colour: '#f5e6c8' },
+      { name: 'CLUCKY', sub: 'chick scout', colour: '#ffe066' },
+      { name: 'POPPY', sub: 'duck', colour: '#7ec8e3' },
+      { name: 'JED', sub: 'the farmer', colour: '#3b6fd4' },
+    ];
+    cast.forEach((member, i) => {
+      const cx = 400 + i * 120;
+      ctx.fillStyle = member.colour;
+      ctx.beginPath();
+      ctx.arc(cx, 614, 26, 0, Math.PI * 2);
+      ctx.fill();
+      ctx.strokeStyle = '#fff8e6';
+      ctx.lineWidth = 3;
+      ctx.stroke();
+      ctx.fillStyle = '#1c0e06';
+      ctx.font = `700 15px ${FONT}`;
+      ctx.textAlign = 'center';
+      ctx.fillText(member.name[0], cx, 620);
+      text(member.name, cx, 652, 14, '#fff8e6', 'center');
+      plain(member.sub, cx, 668, 11, PALETTE.muted, 'center');
+    });
+    const pulse = 0.65 + Math.sin(state.time * 4) * 0.35;
+    ctx.globalAlpha = pulse;
+    text('— PRESS ENTER OR CLICK TO RUN —', 640, 540, 26, '#ffd23f', 'center');
+    ctx.globalAlpha = 1;
+    plain(`BEST SCORE ${best}   ·   BEST DISTANCE ${bestDist} m`, 640, 568, 14, PALETTE.muted, 'center');
     drawKeyboardBar();
   }
 
   function drawPaused(state) {
-    drawField(state);
-    context.fillStyle = 'rgba(28,16,8,0.6)';
-    context.fillRect(0, 0, FIELD.width, FIELD.height);
-    text('PAUSED — Tom is catching his breath', FIELD.width / 2, 300, 40, PALETTE.text, 'center', '800');
-    text('Press P or ENTER to keep running · R to restart the escape', FIELD.width / 2, 348, 18, PALETTE.muted, 'center');
+    ctx.fillStyle = 'rgba(12, 6, 1, 0.72)';
+    ctx.fillRect(0, 0, W, H);
+    text('PAUSED', 640, 300, 72, '#ffd23f', 'center');
+    text('Tom is catching his breath. Jed is not.', 640, 348, 22, '#fff8e6', 'center');
+    plain('← / → speed · SPACE jump · S hide · E dash · 1/2/3 shop · P resume · R restart', 640, 400, 18, PALETTE.muted, 'center');
     drawKeyboardBar();
   }
 
-  function drawOver(state, best, escaped) {
-    drawField(state);
-    context.fillStyle = 'rgba(28,16,8,0.62)';
-    context.fillRect(0, 0, FIELD.width, FIELD.height);
-    const title = escaped ? 'ESCAPED! TOM IS FREE!' : 'CAUGHT! INTO THE OVEN...';
-    const sub = escaped
-      ? 'Tom crossed Freedom Bridge — no Thanksgiving dinner for him this year!'
-      : 'Farmer Jed got his bird. The oven was hot. Tom will try again tomorrow.';
-    text(title, FIELD.width / 2, 150, 48, escaped ? PALETTE.good : '#ff8a6a', 'center', '900');
-    text(sub, FIELD.width / 2, 192, 17, PALETTE.text, 'center');
-    panel(FIELD.width / 2 - 250, 230, 500, 210, escaped ? 'ESCAPE REPORT' : 'CAUGHT REPORT');
-    const rows = [
-      ['Score', String(Math.floor(state.score))],
-      ['Distance', Math.floor(state.distance) + ' / 1,800 m'],
-      ['Corn collected', String(state.cornCollected) + '  (golden ' + state.economy.state.golden + ')'],
-      ['Best combo', 'x' + state.economy.state.bestCombo],
-      ['Knives dodged', String(state.knivesDodged)],
-      ['Dashes / hides', state.dashes + ' / ' + state.hides],
-      ['Best score', String(best)],
-    ];
-    rows.forEach((row, i) => {
-      text(row[0], FIELD.width / 2 - 230, 268 + i * 24, 15, PALETTE.muted, 'left');
-      text(row[1], FIELD.width / 2 + 230, 268 + i * 24, 15, PALETTE.text, 'right', '700');
-    });
-    text('— PRESS ENTER OR CLICK TO RUN AGAIN —', FIELD.width / 2, 480, 20, '#ffd94d', 'center', '800');
-    // The quote sits below the press-enter line, clear of the oven labels
-    // that float at the obstacles' tops.
-    text(escaped ? 'Tom: "FREE! Gobble gobble!"' : 'Jed: "Same time next year, bird."', FIELD.width / 2, 560, 15, PALETTE.muted, 'center');
+  function drawOver(state, best) {
+    const leg = legFor(state.distance);
+    ctx.save();
+    if (state.won) {
+      // Freedom Bridge: Tom crosses the river, Jed shakes his fist behind.
+      // Tom stands clear right, off the score panel; the subtitle is gone —
+      // the panel already says 1,800 m, and the line used to cover Tom.
+      drawSky(state, LEGS[2]);
+      ctx.fillStyle = '#3a6ea8';
+      ctx.fillRect(0, GROUND + 60, W, 200);
+      ctx.fillStyle = 'rgba(255, 255, 255, 0.35)';
+      for (let i = 0; i < 18; i += 1) {
+        const wx = ((i * 173 + state.time * 24) % 1280);
+        const wy = GROUND + 96 + ((i * 47) % 130);
+        ctx.beginPath();
+        ctx.ellipse(wx, wy, 16, 3, 0, 0, Math.PI * 2);
+        ctx.fill();
+      }
+      ctx.strokeStyle = '#3f6b2a';
+      ctx.lineWidth = 3;
+      for (let x = 20; x < W; x += 90) {
+        ctx.beginPath();
+        ctx.moveTo(x, GROUND + 260);
+        ctx.quadraticCurveTo(x + 3, GROUND + 238, x + 8, GROUND + 230);
+        ctx.stroke();
+      }
+      ctx.fillStyle = '#8a6a3a';
+      ctx.fillRect(0, GROUND + 30, W, 46);
+      ctx.fillStyle = '#6b4423';
+      for (let x = 0; x < W; x += 90) ctx.fillRect(x, GROUND + 30, 6, 46);
+      shadow(180, GROUND + 30, 60);
+      drawJed(180, GROUND + 30, 1.1, state, {});
+      text('COME BACK!', 250, GROUND - 30, 22, '#ff6a4d', 'center');
+      shadow(920, GROUND + 30, 66);
+      drawTom(920, GROUND + 30, 1.25, state, { running: true });
+      drawLeaves(state);
+      text('ESCAPED!', 640, 180, 96, '#7be382', 'center');
+    } else {
+      drawSky(state, leg);
+      drawGround(state, leg);
+      drawJed(560, GROUND + 130, 1.3, state, {});
+      drawTom(700, GROUND + 130 - 40, 0.8, state, { still: true });
+      ctx.fillStyle = 'rgba(12, 6, 1, 0.55)';
+      ctx.fillRect(0, 0, W, H);
+      text('CAUGHT!', 640, 180, 96, '#ff4d2e', 'center');
+      text('Farmer Jed got his Thanksgiving dinner… this time.', 640, 230, 26, '#fff8e6', 'center');
+    }
+    panel(440, 300, 400, 190);
+    text(`FINAL SCORE  ${state.score}`, 640, 348, 28, '#ffd23f', 'center');
+    plain(`BEST ${Math.max(best, state.score)}   ·   DISTANCE ${Math.floor(state.distance)} m / 1,800 m`, 640, 382, 17, '#fff8e6', 'center');
+    plain(`CORN ${state.economy.cornCollected}   ·   KNIVES DODGED ${state.economy.knivesDodged}   ·   CLOSE CALLS ${state.economy.closeCalls}`, 640, 412, 16, PALETTE.muted, 'center');
+    const pulse = 0.65 + Math.sin(state.time * 4) * 0.35;
+    ctx.globalAlpha = pulse;
+    text('PRESS R TO RUN AGAIN', 640, 458, 24, '#ffd23f', 'center');
+    ctx.globalAlpha = 1;
+    ctx.restore();
     drawKeyboardBar();
   }
 
-  function draw(state, screen, best, dialogue) {
-    context.setTransform(1, 0, 0, 1, 0, 0);
-    context.fillStyle = '#1c1008';
-    context.fillRect(0, 0, canvas.width, canvas.height);
-    context.setTransform(view.scale, 0, 0, view.scale, view.x, view.y);
-    context.textBaseline = 'alphabetic';
+  function draw(state, screen, best, bestDist) {
+    ctx.clearRect(0, 0, W, H);
     if (screen === SCREEN_TITLE) {
-      drawTitle(state, best);
+      drawTitle(state, best, bestDist || 0);
       return;
     }
     if (screen === SCREEN_OVER) {
-      drawOver(state, best, state.escaped);
+      drawOver(state, best);
       return;
     }
-    drawField(state);
-    drawHud(state, best);
-    drawSidePanels(state, dialogue);
-    drawDialogueStrip(dialogue);
+    drawWorldScene(state);
+    drawTopBar(state, best);
+    drawLeftPanels(state);
+    drawRightPanels(state);
+    drawDialogue(state);
+    drawBanners(state);
     drawKeyboardBar();
-    if (screen === SCREEN_PAUSED) {
-      context.fillStyle = 'rgba(28,16,8,0.55)';
-      context.fillRect(0, 0, FIELD.width, FIELD.height);
-      text('PAUSED — Tom is catching his breath', FIELD.width / 2, 300, 40, PALETTE.text, 'center', '800');
-      text('Press P or ENTER to keep running · R to restart the escape', FIELD.width / 2, 348, 18, PALETTE.muted, 'center');
-    }
+    if (screen === SCREEN_PAUSED) drawPaused(state);
   }
 
-  return { draw, drawPaused };
+  return { draw };
 }

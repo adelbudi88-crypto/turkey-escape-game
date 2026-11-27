@@ -1,422 +1,450 @@
-// Gobble Run — the game's rules and state, with no drawing and no browser
-// in it: Tom the turkey, Farmer Jed chasing behind, hay bales, fences,
-// scarecrows, logs, ovens and falling carving knives, corn to collect,
-// four legs from barnyard to freedom. step() advances one fixed step and
-// returns what happened as bit flags, so the caller can react (sound,
-// dialogue, screens) without the world knowing about screens or sound.
-import { CORN, ESCAPE_BONUS, FIELD, GOALS, KNIFE, LEGS, LIVES, OBSTACLE, RUN, STEP, TURKEY } from './config.js';
-import { createEconomy } from './economy.js';
-import { legIndexFor } from './route.js';
-import { rangeRandom } from './random.js';
+// The rules of the escape: Tom runs 1,800 m while Farmer Jed closes in,
+// obstacles scroll in, knives fall, corn pays, and the dinner bell counts
+// down. Everything random comes from the seeded RNG, so the same seed
+// always plays the same escape.
+import {
+  CORN,
+  DINNER_BELL_SECONDS,
+  FIELD,
+  JED,
+  KNIFE,
+  LEGS,
+  LIVES,
+  PLAYER,
+  PX_PER_METRE,
+  RUN,
+  STEP,
+  TOTAL_DISTANCE,
+} from './config.js';
+import { breakStreak, buyItem, closeCallBonus, collectCorn, createEconomy, dodgeKnife } from './economy.js';
+import { legAt, legFor } from './route.js';
+import { LEG_LINES, lineFor } from './dialogue.js';
 
-export const KIND_BALE = 0;
-export const KIND_FENCE = 1;
-export const KIND_SCARE = 2;
-export const KIND_LOG = 3;
-export const KIND_OVEN = 4;
-export const KIND_KNIFE = 5;
-export const KIND_CORN = 6;
-export const KIND_GOLDEN = 7;
-
-export const EVENT_HIT = 1;
-export const EVENT_CORN = 2;
-export const EVENT_GOLDEN = 4;
-export const EVENT_OVER = 8;
-export const EVENT_ESCAPED = 16;
-export const EVENT_LEG = 32;
-export const EVENT_DODGE = 64;
-export const EVENT_DASH = 128;
-export const EVENT_HIDE = 256;
-
-function overlaps(a, b) {
-  return a.x < b.x + b.width && a.x + a.width > b.x && a.y < b.y + b.height && a.y + a.height > b.y;
-}
-
-/** Forgiving player collision: Tom's hitbox is inset a few pixels, so a
- * jump that clears a bale by a feather does not count as a hit. */
-function overlapsPlayer(item, player) {
-  const inset = 8;
-  return item.x < player.x + player.width - inset
-    && item.x + item.width > player.x + inset
-    && item.y < player.y + player.height - 4
-    && item.y + item.height > player.y + 6;
-}
-
-function obstacleForLeg(leg, random) {
-  if (leg === 0) return random() < 0.6 ? KIND_BALE : KIND_FENCE;
-  if (leg === 1) return random() < 0.5 ? KIND_SCARE : KIND_BALE;
-  if (leg === 2) return random() < 0.5 ? KIND_LOG : KIND_FENCE;
-  return random() < 0.5 ? KIND_OVEN : KIND_KNIFE;
+/** Screen x of something sitting at world distance `at`, right now. */
+export function screenXAt(state, at) {
+  return PLAYER.x + (at - state.distance) * PX_PER_METRE;
 }
 
 export function createWorld(random) {
-  const economy = createEconomy();
-  const player = {
-    x: TURKEY.runX,
-    y: FIELD.groundY - TURKEY.height,
-    width: TURKEY.width,
-    height: TURKEY.height,
-    vy: 0,
-    onGround: true,
-    hidden: false,
-    hideTimer: 0,
-    invulnerable: 0,
-    stamina: 100,
-    dashTimer: 0,
-  };
-  const state = {
-    player,
-    obstacles: [],
-    corns: [],
-    knives: [],
-    leaves: [],
-    distance: 0,
-    score: 0,
-    lives: LIVES,
-    leg: 0,
-    farmerGap: RUN.farmerStartGap,
-    elapsed: 0,
-    spawnTimer: 1.0,
-    cornTimer: 0.6,
-    knifeTimer: 2.4,
-    leafTimer: 0,
-    cornCollected: 0,
-    knivesDodged: 0,
-    dashes: 0,
-    hides: 0,
-    over: false,
-    escaped: false,
-    economy,
-    goalsDone: {},
-  };
+  const state = freshState();
 
-  function reset() {
-    player.x = TURKEY.runX;
-    player.y = FIELD.groundY - TURKEY.height;
-    player.vy = 0;
-    player.onGround = true;
-    player.hidden = false;
-    player.hideTimer = 0;
-    player.invulnerable = 0;
-    player.stamina = 100;
-    player.dashTimer = 0;
-    state.obstacles.length = 0;
-    state.corns.length = 0;
-    state.knives.length = 0;
-    state.leaves.length = 0;
-    state.distance = 0;
-    state.score = 0;
-    state.lives = LIVES;
-    state.leg = 0;
-    state.farmerGap = RUN.farmerStartGap;
-    state.elapsed = 0;
-    state.spawnTimer = 1.0;
-    state.cornTimer = 0.6;
-    state.knifeTimer = 2.4;
-    state.leafTimer = 0;
-    state.cornCollected = 0;
-    state.knivesDodged = 0;
-    state.dashes = 0;
-    state.hides = 0;
-    state.over = false;
-    state.escaped = false;
-    state.goalsDone = {};
-    const fresh = createEconomy();
-    state.economy = fresh;
+  function freshState() {
+    return {
+      time: 0,
+      distance: 0,
+      score: 0,
+      lives: LIVES,
+      leg: 0,
+      speed: 0,
+      tomY: 0,
+      tomVy: 0,
+      grounded: true,
+      hidden: false,
+      hiding: false,
+      hideSaid: false,
+      invuln: 0,
+      runPhase: 0,
+      jedGap: JED.startGap,
+      jedEnraged: false,
+      jedCloseWarned: false,
+      stamina: RUN.staminaMax,
+      dashT: 0,
+      bell: DINNER_BELL_SECONDS,
+      bellRang: false,
+      obstacles: [],
+      knives: [],
+      corns: [],
+      popups: [],
+      leaves: [],
+      dialogue: { speaker: 'Henny', text: 'Thanksgiving is coming — and Tom is NOT the dinner!', t: 5 },
+      radio: ['Henny: Thanksgiving is coming — and Tom is NOT the dinner!'],
+      closeCall: { text: '', t: 0 },
+      banner: { text: '', sub: '', t: 0 },
+      shake: 0,
+      caughtFlash: 0,
+      nextObstacleAt: 55,
+      nextKnifeAt: 40,
+      nextCornAt: 22,
+      won: false,
+      over: false,
+      lineCounter: 0,
+      economy: createEconomy(),
+    };
   }
 
-  function scrollSpeed() {
-    return RUN.baseScroll + RUN.scrollPerLeg * state.leg + (state.economy.state.speedBonus * 900);
+  function say(speaker, text, seconds) {
+    state.dialogue = { speaker, text, t: seconds || 4 };
+    state.radio.push(`${speaker}: ${text}`);
+    if (state.radio.length > 3) state.radio.shift();
   }
 
-  /** A falling carving knife, aimed ahead of Tom. Only the knife timer
-   * calls this; the ground-obstacle timer never spawns one, so two
-   * obstacles can never land on the same spot and form a wall. */
-  function spawnKnife() {
-    // Aimed well ahead of Tom (180–520 px), never dropped on his head:
-    // the player must see it coming and step aside.
-    state.knives.push({
-      kind: KIND_KNIFE, x: player.x + rangeRandom(random, 180, 520), y: -KNIFE.height,
-      width: KNIFE.width, height: KNIFE.height,
-      speed: KNIFE.fallSpeed + state.leg * 40, stuck: 0, passed: false,
-    });
+  function sayEvent(event) {
+    const line = lineFor(event, state.lineCounter);
+    state.lineCounter += 1;
+    if (line) say(line.speaker, line.text);
   }
 
-  function spawnObstacle() {
-    // Never spawn into the last obstacle's space: keep one jump's width
-    // of clear ground between obstacles.
-    for (const item of state.obstacles) {
-      if (item.x > FIELD.width - 220) return;
-    }
-    let kind = obstacleForLeg(state.leg, random);
-    if (kind === KIND_KNIFE) kind = KIND_OVEN;
-    // Narrow obstacles: a bale takes 0.50 s to pass under a jumping Tom,
-    // inside the jump's 0.88 s high arc. Wide ones landed him on top.
-    const widths = [52, 44, 48, 64, 80, 26];
-    const heights = [56, 64, 78, 44, 70, 64];
-    const width = widths[kind];
-    const height = heights[kind];
-    state.obstacles.push({
-      kind, x: FIELD.width + 40, y: FIELD.groundY - height,
-      width, height, passed: false,
-    });
+  function popup(x, y, text, colour) {
+    state.popups.push({ x, y, text, t: 1.2, colour: colour || '#ffd23f' });
   }
 
-  function spawnCornRow() {
-    const golden = random() < 0.14;
-    const count = 3 + Math.floor(random() * 3);
-    const baseY = FIELD.groundY - rangeRandom(random, 70, 190);
+  function spawnLeaves(count) {
+    state.leaves = [];
     for (let i = 0; i < count; i += 1) {
-      state.corns.push({
-        kind: golden && i === 1 ? KIND_GOLDEN : KIND_CORN,
-        x: FIELD.width + 40 + i * 44, y: baseY - Math.abs(i - count / 2) * 8,
-        width: 30, height: 30, taken: false,
+      state.leaves.push({
+        x: random.range(0, FIELD.width),
+        y: random.range(0, FIELD.height),
+        vy: random.range(26, 70),
+        sway: random.range(14, 42),
+        phase: random.range(0, Math.PI * 2),
+        size: random.range(7, 15),
+        rot: random.range(0, Math.PI * 2),
       });
     }
   }
 
-  function spawnLeaf() {
-    state.leaves.push({
-      x: rangeRandom(random, 0, FIELD.width), y: -12,
-      size: rangeRandom(random, 6, 14), drift: rangeRandom(random, -30, 30),
-      fall: rangeRandom(random, 40, 110), hue: Math.floor(random() * 3),
-      phase: random() * 6.28,
+  function spawnObstacle(at) {
+    const leg = legAt(at);
+    const pool = leg >= 3
+      ? ['oven', 'oven', 'knife-log', 'fence', 'hay', 'log']
+      : leg === 2
+        ? ['log', 'log', 'fence', 'scarecrow', 'hay', 'hay']
+        : ['hay', 'fence', 'hay', 'scarecrow', 'log', 'fence'];
+    const kind = random.pick(pool);
+    state.obstacles.push({ kind, at, passed: false, id: state.obstacles.length + at });
+    return kind;
+  }
+
+  function spawnCornArc(at) {
+    const count = random.int(3, 5);
+    const high = random.chance(0.45);
+    for (let i = 0; i < count; i += 1) {
+      state.corns.push({
+        at: at + i * 1.6,
+        height: high ? 120 + Math.sin((i / (count - 1)) * Math.PI) * 60 : 46,
+        golden: random.chance(CORN.goldenChance),
+        taken: false,
+      });
+    }
+  }
+
+  function spawnKnife() {
+    const targetX = PLAYER.x + random.range(-90, 300);
+    state.knives.push({
+      targetX,
+      y: -90,
+      warn: KNIFE.warnSeconds,
+      landed: false,
+      landedT: 0,
+      dodged: false,
     });
   }
 
-  function hurt(events) {
-    if (player.invulnerable > 0 || player.hidden) return events;
+  function hitTom(events) {
+    if (state.invuln > 0 || state.hidden || state.over) return;
     state.lives -= 1;
-    player.invulnerable = 2;
-    state.farmerGap = 42;
-    // The live economy lives on state (reset() swaps it), so break the
-    // combo through state, never through the first economy object.
-    state.economy.breakCombo();
+    state.invuln = PLAYER.invulnerable;
+    state.shake = 0.5;
+    state.caughtFlash = 0.4;
+    breakStreak(state.economy);
+    sayEvent('hit');
+    events.push('hit');
     if (state.lives <= 0) {
       state.over = true;
-      state.escaped = false;
-      return events | EVENT_HIT | EVENT_OVER;
+      events.push('caught');
+      sayEvent('caught');
     }
-    return events | EVENT_HIT;
   }
 
-  function checkGoals() {
-    const done = state.goalsDone;
-    if (state.cornCollected >= GOALS[0].target) done.corn20 = true;
-    if (state.knivesDodged >= GOALS[1].target) done.dodge8 = true;
-    if (state.distance >= GOALS[2].target) done.reach900 = true;
-    if (state.escaped) done.escape = true;
+  function stepLeaves(dt) {
+    const leg = legFor(state.distance);
+    if (state.leaves.length !== leg.leaves) spawnLeaves(leg.leaves);
+    for (const leaf of state.leaves) {
+      leaf.y += leaf.vy * dt;
+      leaf.x += Math.sin(state.time * 1.4 + leaf.phase) * leaf.sway * dt;
+      leaf.rot += dt * 1.5;
+      if (leaf.y > FIELD.height + 10) {
+        leaf.y = -12;
+        leaf.x = random.range(0, FIELD.width);
+      }
+      if (leaf.x < -12) leaf.x = FIELD.width + 10;
+      if (leaf.x > FIELD.width + 12) leaf.x = -10;
+    }
   }
 
-  /**
-   * One fixed step. controls: { dir (-1/0/1), jump, dash, hide, pointerX }.
-   * With `harmless` set (the title screen's backdrop) the world scrolls
-   * but nothing can hurt Tom and nothing scores.
-   */
-  function step(dt, controls, harmless) {
-    let events = 0;
-    state.elapsed += dt;
-    const economyState = state.economy.state;
-    economy.tick(dt);
-    const scroll = scrollSpeed();
+  function step(dt, controls, attract) {
+    const events = [];
+    state.time += dt;
+    if (state.invuln > 0) state.invuln -= dt;
+    if (state.shake > 0) state.shake -= dt;
+    if (state.caughtFlash > 0) state.caughtFlash -= dt;
+    if (state.closeCall.t > 0) state.closeCall.t -= dt;
+    if (state.banner.t > 0) state.banner.t -= dt;
+    if (state.dialogue.t > 0) state.dialogue.t -= dt;
+    for (const pop of state.popups) pop.t -= dt;
+    state.popups = state.popups.filter((pop) => pop.t > 0);
+    stepLeaves(dt);
 
-    // --- Tom: run, jump, dash, hide -------------------------------------
-    const targetX = controls.pointerX !== null && controls.pointerX !== undefined
-      ? Math.min(TURKEY.maxX, Math.max(TURKEY.minX, controls.pointerX - TURKEY.width / 2))
-      : null;
-    if (targetX !== null) {
-      const dx = targetX - player.x;
-      player.x += Math.max(-TURKEY.speed * dt, Math.min(TURKEY.speed * dt, dx));
+    if (attract) {
+      state.runPhase += dt * 9;
+      return events;
+    }
+    if (state.over || state.won) return events;
+
+    // --- the dinner bell: when it rings, Jed runs angry ---
+    state.bell -= dt;
+    if (state.bell <= 0 && !state.bellRang) {
+      state.bellRang = true;
+      state.jedEnraged = true;
+      state.banner = { text: 'THE DINNER BELL RINGS!', sub: 'Jed is furious — run faster!', t: 2.4 };
+      sayEvent('bell');
+      events.push('bell');
+    }
+
+    // --- speed, dash and hide ---
+    const boots = state.economy.boots ? 1.15 : 1;
+    let speed = RUN.baseMetresPerSecond * boots;
+    if (controls.throttle > 0) speed *= 1 + 0.22 * controls.throttle;
+    if (controls.throttle < 0) speed *= 1 + 0.3 * controls.throttle;
+    if (state.dashT > 0) {
+      state.dashT -= dt;
+      speed *= 1.45;
+    }
+    if (controls.dash && state.stamina >= RUN.dashStaminaCost && state.dashT <= 0) {
+      state.stamina -= RUN.dashStaminaCost;
+      state.dashT = 0.7;
+      state.jedGap = Math.min(60, state.jedGap + RUN.dashMetres);
+      sayEvent('dash');
+      events.push('dash');
+      popup(PLAYER.x + 40, FIELD.groundY - 190, 'DASH!', '#7be382');
+    }
+    state.stamina = Math.min(RUN.staminaMax, state.stamina + RUN.staminaRegen * dt);
+    if (state.economy.magnetSeconds > 0) state.economy.magnetSeconds -= dt;
+
+    // Hiding only works tucked into a haystack.
+    const nearHay = state.obstacles.some(
+      (ob) => ob.kind === 'hay' && Math.abs(screenXAt(state, ob.at) - PLAYER.x) < 130,
+    );
+    state.hidden = Boolean(controls.hide && nearHay && state.grounded);
+    state.hiding = Boolean(controls.hide && state.grounded);
+    if (state.hidden) {
+      speed = 0;
+      state.jedGap = Math.min(60, state.jedGap + RUN.hideGapGain * dt);
+      if (!state.hideSaid) {
+        state.hideSaid = true;
+        sayEvent('hide');
+        events.push('hide');
+      }
     } else {
-      player.x = Math.min(TURKEY.maxX, Math.max(TURKEY.minX, player.x + controls.dir * TURKEY.speed * dt));
+      state.hideSaid = false;
     }
-    if (controls.jump && player.onGround) {
-      player.vy = -TURKEY.jumpVelocity;
-      player.onGround = false;
-    }
-    if (!player.onGround) {
-      player.vy += TURKEY.gravity * dt;
-      player.y += player.vy * dt;
-      if (player.y >= FIELD.groundY - player.height) {
-        player.y = FIELD.groundY - player.height;
-        player.vy = 0;
-        player.onGround = true;
-      }
-    }
-    if (player.stamina < 100) player.stamina = Math.min(100, player.stamina + 14 * dt);
-    if (controls.dash && player.stamina >= TURKEY.dashCost && player.dashTimer <= 0) {
-      player.stamina -= TURKEY.dashCost;
-      player.dashTimer = 0.45;
-      state.dashes += 1;
-      state.farmerGap = Math.min(90, state.farmerGap + 9);
-      events |= EVENT_DASH;
-    }
-    if (player.dashTimer > 0) player.dashTimer -= dt;
-    if (controls.hide && player.onGround && player.hideTimer <= 0 && !player.hidden) {
-      player.hidden = true;
-      player.hideTimer = TURKEY.hideSeconds;
-      state.hides += 1;
-      state.farmerGap = Math.min(90, state.farmerGap + 18);
-      events |= EVENT_HIDE;
-    }
-    if (player.hideTimer > 0) {
-      player.hideTimer -= dt;
-      if (player.hideTimer <= 0) player.hidden = false;
-    }
-    if (player.invulnerable > 0) player.invulnerable = Math.max(0, player.invulnerable - dt);
 
-    // --- distance, score, farmer ----------------------------------------
-    if (!harmless) {
-      const dashBoost = player.dashTimer > 0 ? TURKEY.dashBoost : 0;
-      const metres = ((scroll + dashBoost) * dt) / RUN.distancePerMetre;
-      state.distance += metres;
-      state.score += metres * 1;
-      state.farmerGap = Math.max(0, state.farmerGap - RUN.farmerCloseRate * dt * 0.6);
-      const leg = legIndexFor(state.distance);
-      if (leg !== state.leg) {
-        state.leg = leg;
-        events |= EVENT_LEG;
-      }
-      if (state.distance >= RUN.totalMetres) {
-        state.distance = RUN.totalMetres;
-        state.escaped = true;
+    state.speed = speed;
+    state.distance += speed * dt;
+    state.runPhase += dt * (4 + speed * 1.4);
+
+    // --- Jed closes in; running faster than base pulls away ---
+    const gain = JED.gain + (state.jedEnraged ? JED.enragedGain : 0);
+    state.jedGap -= gain * dt;
+    state.jedGap += (speed - RUN.baseMetresPerSecond) * 0.42 * dt;
+    state.jedGap = Math.max(-1, Math.min(60, state.jedGap));
+    if (state.jedGap < JED.closeGap && !state.jedCloseWarned) {
+      state.jedCloseWarned = true;
+      state.closeCall = { text: 'JED IS RIGHT BEHIND YOU!', t: 2 };
+      sayEvent('jedClose');
+      events.push('jedclose');
+    }
+    if (state.jedGap > 25) state.jedCloseWarned = false;
+    if (state.jedGap <= JED.caughtGap) {
+      state.lives -= 1;
+      state.jedGap = 35;
+      state.invuln = PLAYER.invulnerable;
+      state.shake = 0.6;
+      state.caughtFlash = 0.4;
+      breakStreak(state.economy);
+      sayEvent('hit');
+      events.push('hit');
+      if (state.lives <= 0) {
         state.over = true;
-        state.goalsDone.escape = true;
-        // Escaping pays a flat bonus on top of the run's score.
-        state.score += ESCAPE_BONUS;
-        return events | EVENT_ESCAPED | EVENT_OVER;
-      }
-      if (state.farmerGap <= RUN.farmerCatchGap) {
-        events = hurt(events);
-        if (state.over) return events;
+        events.push('caught');
+        sayEvent('caught');
       }
     }
 
-    // --- spawning --------------------------------------------------------
-    state.spawnTimer -= dt;
-    if (state.spawnTimer <= 0) {
-      spawnObstacle();
-      state.spawnTimer = Math.max(
-        OBSTACLE.minGap,
-        OBSTACLE.spawnInterval * (1 - state.leg * 0.09) + random() * 0.5,
-      );
+    // --- legs: a new leg means a banner, a line and a Jed surge ---
+    const leg = legAt(state.distance);
+    if (leg !== state.leg) {
+      state.leg = leg;
+      state.jedGap = Math.max(8, state.jedGap - 6);
+      const legLine = LEG_LINES[leg];
+      state.banner = { text: `LEG ${leg + 1}/4 — ${LEGS[leg].name.toUpperCase()}`, sub: legLine.text, t: 2.6 };
+      say(legLine.speaker, legLine.text, 4);
+      events.push('leg');
     }
-    state.cornTimer -= dt;
-    if (state.cornTimer <= 0) {
-      spawnCornRow();
-      state.cornTimer = 1.6 + random() * 1.2;
+
+    // --- spawning ahead of Tom ---
+    while (state.distance + 62 > state.nextObstacleAt) {
+      spawnObstacle(state.nextObstacleAt);
+      state.nextObstacleAt += random.range(38, 68);
     }
-    state.knifeTimer -= dt;
-    if (state.knifeTimer <= 0) {
+    while (state.distance + 62 > state.nextCornAt) {
+      spawnCornArc(state.nextCornAt);
+      state.nextCornAt += random.range(24, 40);
+    }
+    while (state.distance + 62 > state.nextKnifeAt) {
       spawnKnife();
-      state.knifeTimer = 3.5 + random() * 1.5;
-    }
-    // Leaves drift in leg 3 (forest) and a few everywhere for autumn feel.
-    state.leafTimer -= dt;
-    if (state.leafTimer <= 0) {
-      spawnLeaf();
-      state.leafTimer = state.leg === 2 ? 0.12 : 0.55;
+      state.nextKnifeAt += random.range(KNIFE.spawnEveryMetres * 0.7, KNIFE.spawnEveryMetres * 1.3);
     }
 
-    // --- obstacles move and collide --------------------------------------
-    const move = (scroll + (player.dashTimer > 0 ? TURKEY.dashBoost : 0)) * dt;
-    for (let i = state.obstacles.length - 1; i >= 0; i -= 1) {
-      const item = state.obstacles[i];
-      item.x -= move;
-      if (item.x + item.width < 0) {
-        state.obstacles.splice(i, 1);
-        continue;
-      }
-      if (!item.passed && item.x + item.width < player.x) {
-        item.passed = true;
-        if (!harmless) state.score += 5;
-      }
-      if (!harmless && !player.hidden && overlapsPlayer(item, player)) {
-        state.obstacles.splice(i, 1);
-        events = hurt(events);
-        if (state.over) return events;
+    // --- jumping and gravity ---
+    if (controls.jump && state.grounded && !state.hidden) {
+      state.tomVy = PLAYER.jumpVelocity;
+      state.grounded = false;
+    }
+    if (!state.grounded) {
+      state.tomY += state.tomVy * dt;
+      state.tomVy -= PLAYER.gravity * dt;
+      if (state.tomY <= 0) {
+        state.tomY = 0;
+        state.tomVy = 0;
+        state.grounded = true;
       }
     }
-    for (let i = state.knives.length - 1; i >= 0; i -= 1) {
-      const knife = state.knives[i];
-      if (knife.stuck > 0) {
-        knife.stuck -= dt;
-        if (knife.stuck <= 0) state.knives.splice(i, 1);
-        continue;
-      }
-      knife.y += knife.speed * dt;
-      knife.x -= move * 0.25;
-      if (knife.y >= FIELD.groundY - knife.height) {
-        knife.y = FIELD.groundY - knife.height;
-        // The blade stuck in the ground without touching Tom: that IS
-        // the dodge. Count it here, not when it drifts past, because a
-        // stuck knife is removed before it ever passes Tom's x. Mark it
-        // passed so the drift-past check below cannot count it twice.
-        if (knife.stuck === 0 && !harmless) {
-          state.knivesDodged += 1;
-          state.score += KNIFE.dodgePoints;
-          events |= EVENT_DODGE;
-          knife.passed = true;
-        }
-        knife.stuck = 1.1;
-      }
-      if (!knife.passed && knife.x + knife.width < player.x) {
-        knife.passed = true;
-        if (!harmless) {
-          state.knivesDodged += 1;
-          state.score += KNIFE.dodgePoints;
-          events |= EVENT_DODGE;
-        }
-      }
-      if (!harmless && !player.hidden && knife.stuck === 0 && overlapsPlayer(knife, player)) {
-        state.knives.splice(i, 1);
-        events = hurt(events);
-        if (state.over) return events;
+
+    // --- shop, bought with corn mid-run ---
+    if (controls.shop >= 0) {
+      const message = buyItem(state.economy, state, controls.shop);
+      if (message) {
+        say('Henny', message, 3.5);
+        events.push('buy');
       }
     }
-    // --- corn: magnet, collect -------------------------------------------
-    for (let i = state.corns.length - 1; i >= 0; i -= 1) {
-      const corn = state.corns[i];
-      corn.x -= move;
-      if (economyState.magnetSeconds > 0) {
-        const cx = corn.x + corn.width / 2;
-        const cy = corn.y + corn.height / 2;
-        const px = player.x + player.width / 2;
-        const py = player.y + player.height / 2;
-        const dx = px - cx;
-        const dy = py - cy;
-        const dist = Math.hypot(dx, dy) || 1;
+
+    // --- obstacles: hit them on the ground, jump them in the air ---
+    // Tom's hitbox is his body core, not his tail or beak: the drawing is
+    // wider than the bird that can be hit, which is what makes jumps fair.
+    const tomLeft = PLAYER.x + 4;
+    const tomRight = PLAYER.x + PLAYER.width - 44;
+    const tomFeet = FIELD.groundY - state.tomY;
+    for (const ob of state.obstacles) {
+      const x = screenXAt(state, ob.at);
+      const width = ob.kind === 'hay' ? 120 : ob.kind === 'oven' ? 110 : 84;
+      if (x + width < -40 || x > FIELD.width + 40) continue;
+      // How high Tom must be to clear it: fences and ovens are tall, hay
+      // and logs are low. A jump clears the tall ones for about half a
+      // second mid-flight, which is the fair window for a human player.
+      const top = ob.kind === 'oven'
+        ? FIELD.groundY - 104
+        : ob.kind === 'fence' || ob.kind === 'scarecrow'
+          ? FIELD.groundY - 100
+          : FIELD.groundY - 80;
+      const overlaps = x < tomRight && x + width > tomLeft && tomFeet > top + 12;
+      if (overlaps && !ob.passed && !state.hidden) {
+        ob.passed = true;
+        hitTom(events);
+      }
+      if (x + width < tomLeft && !ob.passed) {
+        ob.passed = true;
+        state.score += 5;
+      }
+    }
+    state.obstacles = state.obstacles.filter((ob) => screenXAt(state, ob.at) > -220);
+
+    // --- corn: walk into it, or let the magnet fetch it ---
+    const tomCentreX = PLAYER.x + PLAYER.width / 2;
+    const tomCentreY = FIELD.groundY - state.tomY - 66;
+    for (const corn of state.corns) {
+      if (corn.taken) continue;
+      let x = screenXAt(state, corn.at);
+      let y = FIELD.groundY - corn.height;
+      if (state.economy.magnetSeconds > 0) {
+        const dx = tomCentreX - x;
+        const dy = tomCentreY - y;
+        const dist = Math.hypot(dx, dy);
         if (dist < 260) {
-          corn.x += (dx / dist) * 320 * dt;
-          corn.y += (dy / dist) * 320 * dt;
+          x += (dx / dist) * 420 * dt;
+          y += (dy / dist) * 420 * dt;
+          corn.at = state.distance + (x - PLAYER.x) / PX_PER_METRE;
+          corn.height = FIELD.groundY - y;
         }
       }
-      if (corn.x + corn.width < 0) {
-        state.corns.splice(i, 1);
+      const near = Math.abs(x - tomCentreX) < 62 && Math.abs(y - tomCentreY) < 78;
+      if (near) {
+        corn.taken = true;
+        const points = collectCorn(state.economy, corn.golden);
+        state.score += points;
+        popup(x, y - 30, `+${points}`, corn.golden ? '#ffd23f' : '#fff8e6');
+        sayEvent(corn.golden ? 'golden' : 'corn');
+        events.push(corn.golden ? 'golden' : 'corn');
+      }
+    }
+    state.corns = state.corns.filter((corn) => !corn.taken && screenXAt(state, corn.at) > -80);
+
+    // --- knives: a red marker warns where one will land ---
+    for (const knife of state.knives) {
+      if (knife.landed) {
+        knife.landedT += dt;
         continue;
       }
-      if (!harmless && overlaps(corn, player)) {
-        const golden = corn.kind === KIND_GOLDEN;
-        const points = state.economy.collect(golden);
-        state.score += points;
-        state.cornCollected += 1;
-        state.corns.splice(i, 1);
-        events |= golden ? EVENT_GOLDEN : EVENT_CORN;
+      if (knife.warn > 0) {
+        knife.warn -= dt;
+        knife.y = -90;
+      } else {
+        knife.y += KNIFE.fallSpeed * dt;
+      }
+      if (knife.y >= FIELD.groundY - 8) {
+        knife.y = FIELD.groundY - 8;
+        knife.landed = true;
+        const gap = Math.abs(knife.targetX - tomCentreX);
+        if (gap < 62 && state.grounded && !state.hidden) {
+          hitTom(events);
+        } else if (gap < 62 + KNIFE.closeCallPx) {
+          const bonus = closeCallBonus(state.economy);
+          state.score += bonus;
+          state.closeCall = { text: 'CLOSE CALL! +25', t: 1.8 };
+          state.shake = Math.max(state.shake, 0.25);
+          sayEvent('closeCall');
+          events.push('close');
+          popup(tomCentreX, tomCentreY - 90, 'CLOSE CALL +25', '#ff6a4d');
+        } else {
+          const points = dodgeKnife(state.economy);
+          state.score += points;
+          sayEvent('dodge');
+          events.push('dodge');
+          popup(knife.targetX, FIELD.groundY - 120, `DODGED +${points}`, '#7be382');
+        }
       }
     }
-    // --- leaves drift ------------------------------------------------------
-    for (let i = state.leaves.length - 1; i >= 0; i -= 1) {
-      const leaf = state.leaves[i];
-      leaf.y += leaf.fall * dt;
-      leaf.x += (leaf.drift + Math.sin(state.elapsed * 2 + leaf.phase) * 24) * dt;
-      if (leaf.y > FIELD.height + 16) state.leaves.splice(i, 1);
+    state.knives = state.knives.filter((knife) => !knife.landed || knife.landedT < 0.8);
+
+    // --- the bridge: 1,800 m and Tom is free ---
+    if (state.distance >= TOTAL_DISTANCE) {
+      state.distance = TOTAL_DISTANCE;
+      state.won = true;
+      state.score += 500;
+      events.push('won');
+      sayEvent('escaped');
     }
-    checkGoals();
+
     return events;
   }
 
-  reset();
-  return { state, reset, step, scrollSpeed };
-}
+  function reset() {
+    const keep = state;
+    const fresh = freshState();
+    for (const key of Object.keys(fresh)) keep[key] = fresh[key];
+    spawnLeaves(LEGS[0].leaves);
+    say('Henny', 'Thanksgiving is coming — and Tom is NOT the dinner!', 5);
+  }
 
-export { LEGS, STEP };
+  spawnLeaves(LEGS[0].leaves);
+
+  return {
+    state,
+    step,
+    reset,
+    screenXAt: (at) => screenXAt(state, at),
+    say,
+    sayEvent,
+  };
+}

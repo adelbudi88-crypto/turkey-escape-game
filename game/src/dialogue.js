@@ -1,66 +1,76 @@
-// Gobble Run — the talking flock. Named characters speak in rotation as
-// the escape unfolds: Tom the turkey, Henny the lookout hen, Clucky the
-// chick scout, Poppy the duck, and Farmer Jed himself, shouting behind.
-// Lines are picked by leg and by event, never at random from the whole
-// list, so the story stays in order.
+// What the flock says. Tom runs, Henny watches, Clucky scouts ahead and
+// Poppy quacks from the pond; Jed shouts when he is close. Every line is
+// tied to a leg or an event, so the dialogue strip always talks about
+// what is actually happening on screen.
 import { LEGS } from './config.js';
 
-const LEG_LINES = [
-  [
-    'Tom: "They want me for DINNER? Not today!"',
-    'Henny: "Run, Tom! Jed is right behind the barn!"',
-    'Jed: "Come back here, you delicious bird!"',
-  ],
-  [
-    'Henny: "Stay in the rows — he cannot see us in the corn!"',
-    'Clucky: "Corn ahead! Grab it, Tom, grab it!"',
-    'Jed: "I can hear you gobbling in there!"',
-  ],
-  [
-    'Clucky: "The leaves hide us — but the wind hides HIM too!"',
-    'Poppy: "Keep going! The river bridge is past the trees!"',
-    'Jed: "No bird outruns Jed Hawkins in HIS woods!"',
-  ],
-  [
-    'Tom: "Past the oven, over the bridge — FREEDOM!"',
-    'Henny: "Mind the knives! Mind the OVEN!"',
-    'Jed: "The oven is HOT, birdie. Come home!"',
-  ],
-];
+/** Who announces each leg: Henny opens the farm legs, Clucky the woods, Poppy the kitchen. */
+const LEG_SPEAKERS = ['Henny', 'Henny', 'Clucky', 'Poppy'];
 
-const EVENT_LINES = {
-  corn: ['Tom: "Corn! Fuel for the great escape!"', 'Clucky: "Nice grab, Tom!"'],
-  golden: ['Tom: "GOLDEN corn! Thanksgiving can wait!"', 'Henny: "That one is worth fifty!"'],
-  hit: ['Tom: "OW! Feathers everywhere!"', 'Jed: "HA! Got you, bird!"'],
-  dash: ['Tom: "GOBBLE AND GO!"', 'Clucky: "Wheee! Too fast for Jed!"'],
-  hide: ['Tom: "Shhh… he cannot see me in the hay…"', 'Henny: "Hold still. HOLD STILL."'],
-  leg: ['Tom: "One leg down! Keep running!"', 'Poppy: "The bridge is closer now!"'],
-  caught: ['Jed: "GOTCHA! Into the oven with you!"', 'Tom: "Not the oven! ANYTHING but the oven!"'],
-  escaped: ['Tom: "FREE! No Thanksgiving dinner for ME!"', 'Henny: "You did it, Tom! Gobble gobble!"'],
+/** The line each leg opens with, spoken by the flock. */
+export const LEG_LINES = LEGS.map((leg, index) => ({
+  speaker: LEG_SPEAKERS[index] || 'Henny',
+  text: leg.tagline,
+}));
+
+export const EVENT_LINES = {
+  start: [
+    { speaker: 'Henny', text: 'Thanksgiving is coming — and Tom is NOT the dinner!' },
+    { speaker: 'Tom', text: 'Gobble! 1,800 metres to freedom. Here we go!' },
+  ],
+  corn: [
+    { speaker: 'Clucky', text: 'Corn! Grab it — corn is dinner money AND points!' },
+    { speaker: 'Henny', text: 'Golden corn! That one pays fifty!' },
+    { speaker: 'Poppy', text: 'Quack! Keep the streak alive — every fifth pays double!' },
+  ],
+  golden: [{ speaker: 'Clucky', text: 'GOLDEN CORN! Fifty points, just like that!' }],
+  hit: [
+    { speaker: 'Jed', text: 'Gotcha, bird! Into the oven with you!' },
+    { speaker: 'Tom', text: 'Ouch! A feather down — keep running!' },
+    { speaker: 'Henny', text: 'He clipped you! Watch the red markers!' },
+  ],
+  dodge: [
+    { speaker: 'Clucky', text: 'That knife missed by a feather! +15!' },
+    { speaker: 'Poppy', text: 'Ducked it! Nice feet, Tom!' },
+  ],
+  closeCall: [
+    { speaker: 'Henny', text: 'CLOSE CALL! Jed nearly had you — +25!' },
+    { speaker: 'Tom', text: 'Too close! My heart is doing the gobble-gobble!' },
+    { speaker: 'Jed', text: 'So CLOSE! Come back here, dinner!' },
+  ],
+  dash: [
+    { speaker: 'Tom', text: 'DASH! Eat my dust, farmer!' },
+    { speaker: 'Jed', text: 'Hey! No fair sprinting!' },
+  ],
+  hide: [
+    { speaker: 'Henny', text: 'Hide in the hay — he loses the scent!' },
+    { speaker: 'Clucky', text: 'Shhh… he is looking right at the haystack!' },
+  ],
+  jedClose: [
+    { speaker: 'Jed', text: 'I can hear you gobbling, bird!' },
+    { speaker: 'Henny', text: 'Jed is RIGHT behind you — DASH or HIDE!' },
+    { speaker: 'Jed', text: 'The carving knife is already sharpened!' },
+  ],
+  leg: [
+    { speaker: 'Clucky', text: 'New ground! Keep those legs moving!' },
+    { speaker: 'Henny', text: 'Leg done. The next one is harder — stay sharp!' },
+  ],
+  bell: [{ speaker: 'Poppy', text: 'The dinner bell is ringing — Jed is furious now!' }],
+  shop: [{ speaker: 'Henny', text: 'Corn well spent! That refit will save feathers.' }],
+  caught: [
+    { speaker: 'Jed', text: 'Into the oven, Thanksgiving dinner!' },
+    { speaker: 'Tom', text: 'Not today, farmer… not today…' },
+  ],
+  escaped: [
+    { speaker: 'Tom', text: 'FREEDOM! 1,800 metres — I am NOT dinner!' },
+    { speaker: 'Henny', text: 'He did it! The whole flock is free!' },
+    { speaker: 'Poppy', text: 'Quack quack — best Thanksgiving ever!' },
+  ],
 };
 
-/** The line the title screen shows, per leg, for the story strip. */
-export function legLine(legIndex, slot) {
-  const lines = LEG_LINES[Math.min(legIndex, LEG_LINES.length - 1)];
-  return lines[slot % lines.length];
-}
-
-/** The leg's own opening line (the first line of its set). */
-export function legIntro(legIndex) {
-  return LEGS[Math.min(legIndex, LEGS.length - 1)].line;
-}
-
-export function eventLine(kind, counter) {
-  const lines = EVENT_LINES[kind] || LEG_LINES[0];
+/** Pick a line for an event, rotating so repeats stay rare. */
+export function lineFor(event, counter) {
+  const lines = EVENT_LINES[event];
+  if (!lines || lines.length === 0) return null;
   return lines[counter % lines.length];
-}
-
-/** The line the title screen's story strip shows before the run starts. */
-export function titleLine() {
-  return 'Tom: "They want me for DINNER? Not today!"';
-}
-
-/** All dialogue lines, for the dossier outline and for tests. */
-export function allDialogueLines() {
-  return [...LEG_LINES.flat(), ...Object.values(EVENT_LINES).flat()];
 }

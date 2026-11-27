@@ -1,149 +1,194 @@
-// Gobble Run — every tuning number, colour, leg and character in one place.
+// Gobble Run v2 — every tuning number, leg and colour in one place.
 // The playfield is a fixed 1280x720 logical area; the renderer scales it to
-// the window, so no rule below depends on the screen size.
-export const FIELD = { width: 1280, height: 720, groundY: 596 };
+// the window, so no rule below depends on the screen size. v2 reframes the
+// camera: the ground band starts at y=330 (the bottom 54% of the frame is
+// earth, fences and corn), the sky is only the top strip, and Tom and Jed
+// are drawn big enough to read at thumbnail size.
+export const FIELD = { width: 1280, height: 720, groundY: 330, barY: 688 };
 
 /** The simulation's fixed step, in seconds: 60 updates a second. */
 export const STEP = 1 / 60;
 
-export const TURKEY = {
-  width: 74,
-  height: 62,
-  runX: 330,
-  minX: 90,
-  maxX: 980,
-  speed: 330,
-  // A jump lasts a full second and peaks ~237 px up: Tom stays above a
-  // 56 px bale for 0.87 s, longer than the 0.58 s a bale needs to pass
-  // under him at scroll speed. A shorter jump lands him on the bale.
-  jumpVelocity: 950,
-  gravity: 1900,
-  dashCost: 30,
-  dashBoost: 300,
-  hideSeconds: 2.2,
+/** The whole escape: barnyard, cornfield, autumn forest, kitchen, bridge. */
+export const TOTAL_DISTANCE = 1800;
+
+/** Pixels the world scrolls for every metre Tom runs. */
+export const PX_PER_METRE = 26;
+
+export const PLAYER = {
+  width: 116,
+  height: 132,
+  x: 400,
+  // A floaty, forgiving jump: ~1.14 s in the air, clearing a fence for
+  // almost a second of it — a human player gets a fair window, not a
+  // frame-perfect one, and Tom stays above a wide obstacle for its whole
+  // crossing instead of landing on its far edge.
+  jumpVelocity: 1250,
+  gravity: 2200,
+  invulnerable: 1.6,
+};
+
+export const JED = {
+  width: 118,
+  height: 152,
+  startGap: 42,
+  closeGap: 15,
+  caughtGap: 0,
+  /** Metres per second Jed gains on Tom while Tom just runs. */
+  gain: 0.32,
+  /** Extra gain while the dinner bell has run out. */
+  enragedGain: 0.85,
 };
 
 export const RUN = {
-  baseScroll: 250,
-  scrollPerLeg: 26,
-  distancePerMetre: 10,
-  legMetres: 450,
-  totalMetres: 1800,
-  farmerStartGap: 58,
-  // Jed closes slowly enough that a fair run stays ahead of him; hits,
-  // not the clock, are what let him catch Tom.
-  farmerCloseRate: 1.5,
-  farmerCatchGap: 3,
+  baseMetresPerSecond: 9,
+  throttleMin: 0.55,
+  throttleMax: 1.45,
+  dashMetres: 9,
+  dashStaminaCost: 34,
+  staminaMax: 100,
+  staminaRegen: 16,
+  hideGapGain: 14,
 };
 
 export const LIVES = 3;
 
-export const CORN = { points: 10, goldenPoints: 50, cornPerMetre: 1 };
+/** The most feathers Tom can hold at once (Feather Shield caps here). */
+export const FEATHER_MAX = 5;
 
-/** Flat bonus paid the moment Tom crosses Freedom Bridge. */
-export const ESCAPE_BONUS = 500;
-export const KNIFE = { width: 26, height: 64, fallSpeed: 380, dodgePoints: 15 };
-export const OBSTACLE = { spawnInterval: 1.4, minGap: 0.8, speedJitter: 40 };
+/** Thanksgiving dinner is served this many seconds after the run starts. */
+export const DINNER_BELL_SECONDS = 180;
 
-/** One leg of the escape: name, place, light, ground and what hunts Tom there. */
-export const LEGS = [
-  {
-    name: 'BARNYARD BREAKOUT',
-    place: 'Kandang Ayam · Hawkins Farm',
-    sky: ['#ff9e4f', '#ffc46b', '#ffe3a1'],
-    sun: '#fff3c4',
-    hillFar: '#c98a4b',
-    hillNear: '#a8652f',
-    ground: '#8a5a2b',
-    grass: '#d9a441',
-    danger: 'hay bale',
-    line: 'Jed: "That bird is DINNER, boys!"',
-  },
-  {
-    name: 'CORNFIELD DASH',
-    place: 'Ladang Jagung · Row 12',
-    sky: ['#ff8a3d', '#ffb347', '#ffd98a'],
-    sun: '#fff0b0',
-    hillFar: '#b97a35',
-    hillNear: '#96592a',
-    ground: '#7d4f24',
-    grass: '#e8b93f',
-    danger: 'scarecrow',
-    line: 'Henny: "Stay in the rows, Tom — he cannot see us in the corn!"',
-  },
-  {
-    name: 'AUTUMN FOREST',
-    place: 'Hutan Musim Gugur · Leaf Storm',
-    sky: ['#e86a4a', '#f49a4d', '#ffd27a'],
-    sun: '#ffe9a8',
-    hillFar: '#8a5a33',
-    hillNear: '#6b4423',
-    ground: '#5d3d1e',
-    grass: '#c98a2e',
-    danger: 'fallen log',
-    line: 'Clucky: "The leaves hide us — but the wind hides HIM too!"',
-  },
-  {
-    name: 'KITCHEN GAUNTLET',
-    place: 'Dapur Thanksgiving · The Oven',
-    sky: ['#c94f2e', '#e87a3a', '#ffb35c'],
-    sun: '#ffd9a0',
-    hillFar: '#7a4a28',
-    hillNear: '#5d3418',
-    ground: '#4e2c14',
-    grass: '#b97a2e',
-    danger: 'carving knife',
-    line: 'Tom: "Past the oven, over the bridge — FREEDOM!"',
-  },
-];
+export const KNIFE = {
+  width: 26,
+  height: 74,
+  fallSpeed: 430,
+  warnSeconds: 0.75,
+  spawnEveryMetres: 55,
+  dodgePoints: 15,
+  closeCallPx: 46,
+};
 
-/** The named flock and the farmer, with a one-line status each. */
-export const FLOCK = [
-  { name: 'Tom', role: 'the runaway turkey', status: 'RUNNING' },
-  { name: 'Henny', role: 'hen, lookout', status: 'HIDING' },
-  { name: 'Clucky', role: 'chick, scout', status: 'AHEAD' },
-  { name: 'Poppy', role: 'duck, river guide', status: 'WAITING' },
-];
+export const CORN = {
+  size: 30,
+  points: 10,
+  goldenPoints: 50,
+  goldenChance: 0.14,
+  /** Every Nth unbroken pickup doubles that pickup. */
+  streakDouble: 5,
+};
 
-export const FARMER = { name: 'Jed Hawkins', role: 'farmer, carving knife in hand' };
-
-/** Goals ticked live during a run; the checklist on the left shows them. */
-export const GOALS = [
-  { id: 'corn20', label: 'Collect 20 corn', target: 20 },
-  { id: 'dodge8', label: 'Dodge 8 knives', target: 8 },
-  { id: 'reach900', label: 'Reach 900 m', target: 900 },
-  { id: 'escape', label: 'Escape 1,800 m', target: 1800 },
-];
-
-/** Refit shop: spend corn (keys 1/2/3) any time during a run. */
 export const SHOP = [
   { key: '1', name: 'Feather Shield', cost: 40, blurb: '+1 feather (life) now' },
   { key: '2', name: 'Swift Boots', cost: 60, blurb: '+15% run speed, rest of run' },
   { key: '3', name: 'Corn Magnet', cost: 50, blurb: 'corn flies to Tom, 60 s' },
 ];
 
+export const MISSIONS = [
+  { id: 'corn20', text: 'Collect 20 corn', target: 20 },
+  { id: 'dodge8', text: 'Dodge 8 knives', target: 8 },
+  { id: 'reach900', text: 'Reach 900 m', target: 900 },
+  { id: 'escape', text: 'Escape 1,800 m', target: 1800 },
+];
+
+/** One leg per stretch of the run: name, span, palette and weather. */
+export const LEGS = [
+  {
+    name: 'Barnyard',
+    from: 0,
+    to: 450,
+    place: 'Hawkins Farm · the red barn',
+    skyTop: '#ffb347',
+    skyBottom: '#ffd98a',
+    sun: '#fff3c4',
+    hill: '#c98a3d',
+    hillFar: '#e0a958',
+    ground: '#7a4a22',
+    path: '#d9a05b',
+    leaf: '#e8a33c',
+    leaves: 14,
+    tagline: 'The barn door is open. RUN!',
+  },
+  {
+    name: 'Cornfield Dash',
+    from: 450,
+    to: 900,
+    place: 'Ladang Jagung · Row 12',
+    skyTop: '#ff9e3d',
+    skyBottom: '#ffe08a',
+    sun: '#fff7cf',
+    hill: '#b5772e',
+    hillFar: '#d99a4a',
+    ground: '#6e421c',
+    path: '#c98f45',
+    leaf: '#f2c94c',
+    leaves: 22,
+    tagline: 'Stay in the rows — he cannot see us in the corn!',
+  },
+  {
+    name: 'Autumn Forest',
+    from: 900,
+    to: 1350,
+    place: 'Old oak woods · leaf storm',
+    skyTop: '#e86a2e',
+    skyBottom: '#ffb35c',
+    sun: '#ffe9a8',
+    hill: '#8a4a24',
+    hillFar: '#b06a33',
+    ground: '#5d3416',
+    path: '#a86f35',
+    leaf: '#ff7a2e',
+    leaves: 64,
+    tagline: 'Leaves everywhere — perfect cover!',
+  },
+  {
+    name: 'Kitchen Gauntlet',
+    from: 1350,
+    to: 1800,
+    place: 'The farmhouse kitchen · oven row',
+    skyTop: '#c94b2e',
+    skyBottom: '#ff8a4d',
+    sun: '#ffd9a0',
+    hill: '#7a3a20',
+    hillFar: '#9c5230',
+    ground: '#4e2a14',
+    path: '#96603a',
+    leaf: '#ff5a2e',
+    leaves: 30,
+    tagline: 'The oven is HOT. The bridge is close!',
+  },
+];
+
+/** The named flock: who they are, where they stand, what colour they are. */
+export const FLOCK = [
+  { name: 'Tom', role: 'the runaway', colour: '#8a5230' },
+  { name: 'Henny', role: 'lookout hen', colour: '#f5e6c8' },
+  { name: 'Clucky', role: 'chick scout', colour: '#ffe066' },
+  { name: 'Poppy', role: 'duck', colour: '#7ec8e3' },
+  { name: 'Jed', role: 'Farmer Jed Hawkins', colour: '#3b6fd4' },
+];
+
 export const PALETTE = {
-  panel: 'rgba(28,16,8,0.82)',
-  panelEdge: '#ffb35c',
-  text: '#fff6e6',
-  muted: '#f2c98a',
-  accent: '#ffb35c',
-  danger: '#ff5a3c',
-  good: '#8fe388',
-  gold: '#ffd94d',
-  sky: '#ff9e4f',
-  turkeyBody: '#8a5230',
-  turkeyTail: ['#a0522d', '#d2691e', '#e8a33c', '#c94f2e'],
-  farmerShirt: '#3a6ea5',
-  farmerHat: '#6b4423',
-  knifeBlade: '#dfe6ee',
-  knifeHandle: '#4a2c14',
+  panel: 'rgba(28, 16, 6, 0.82)',
+  panelEdge: '#ffb347',
+  text: '#fff8e6',
+  muted: '#e8c98a',
+  accent: '#ffd23f',
+  danger: '#ff4d2e',
+  good: '#7be382',
+  tom: '#8a5230',
+  tail: ['#a0522d', '#d2691e', '#e8a33c', '#c0392b'],
+  head: '#f5f0e6',
+  wattle: '#e5534b',
+  beak: '#f2a541',
+  knife: '#e8edf2',
+  knifeHandle: '#7a4a26',
   corn: '#f2c94c',
-  cornLeaf: '#5da24a',
+  cornHusk: '#7fb069',
 };
 
 export const FONT = 'system-ui, -apple-system, "Segoe UI", sans-serif';
 
-/** Where the best score is kept between visits (this browser only). */
-export const BEST_KEY = 'gobble-run.best';
-export const BEST_DISTANCE_KEY = 'gobble-run.best-distance';
+/** Where the best score and best distance are kept between visits. */
+export const BEST_KEY = 'gobble-run-v2.best';
+export const BEST_DIST_KEY = 'gobble-run-v2.best-distance';

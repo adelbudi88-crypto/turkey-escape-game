@@ -1,9 +1,8 @@
 // A tiny static server for game/ (Node 22, standard library only), so the
-// entry can be played locally without a build step: `node serve.ts`
-// serves game/ on http://localhost:8080. It sends the MIME types a browser
-// game needs, refuses any path outside game/, and otherwise does nothing
-// clever: a development convenience, not a web server for the internet.
-// It binds only to 127.0.0.1 and serves only files under game/.
+// entry can be played locally without a build step: `node serve.ts` serves
+// game/ on http://localhost:8080 (or --port N). It sends the MIME types a
+// browser game needs, refuses any path outside game/, and otherwise does
+// nothing clever: a development convenience, not a web server.
 import { createReadStream, statSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { extname, join, normalize, resolve, sep } from 'node:path';
@@ -24,6 +23,15 @@ const MIME: Record<string, string> = {
   '.png': 'image/png',
   '.jpg': 'image/jpeg',
   '.jpeg': 'image/jpeg',
+  '.gif': 'image/gif',
+  '.webp': 'image/webp',
+  '.svg': 'image/svg+xml',
+  '.ico': 'image/x-icon',
+  '.woff2': 'font/woff2',
+  '.wav': 'audio/wav',
+  '.mp3': 'audio/mpeg',
+  '.ogg': 'audio/ogg',
+  '.txt': 'text/plain; charset=utf-8',
 };
 
 createServer((request, response) => {
@@ -33,6 +41,10 @@ createServer((request, response) => {
     pathname = decodeURIComponent(url.pathname);
   } catch {
     response.writeHead(400).end('bad request');
+    return;
+  }
+  if (pathname === '/favicon.ico') {
+    response.writeHead(204).end();
     return;
   }
   if (pathname.endsWith('/')) pathname += 'index.html';
